@@ -118,7 +118,7 @@ bursts up to ~900 ms, 1.6 % loss, EGM inter-arrival bunching up to 213 ms.
     a running session.
   - `prepare_command_mode_switch()` refuses command claims otherwise.
 
-### 3. Per-packet step limit [HIGH, parameter, default off]
+### 3. Per-packet step limit [HIGH, parameter, default 1.5 since H]
 
 - **ROS 1.** One write per received message (`egm_hardware_interface_main.cpp:117-125`,
   period = the measured wait), so its per-period velocity clamp *is* a per-packet
@@ -133,7 +133,7 @@ bursts up to ~900 ms, 1.6 % loss, EGM inter-arrival bunching up to 213 ms.
   - an inbound gap longer than the grace holds and deactivates (item 2), never
     extrapolates.
 
-  Off by default until the owner decides.
+  On by default at 1.5 (H).
 
 ### 4. Velocity feed-forward [HIGH impact, parameter, default unchanged]
 
@@ -227,7 +227,7 @@ bursts up to ~900 ms, 1.6 % loss, EGM inter-arrival bunching up to 213 ms.
 | D+E | `velocity_command_mode` (default unchanged), joint bounds never wider than the controller's | see PR |
 | F | rws_client callback groups, one RWS session pair, bounded RWS wait in the hardware | see PR |
 | F2 | rws_client: one RWSManager per role again (shared manager answered services "Server is busy" during polls) | see PR |
-| H | red-team fixes on top of the above: step limit counts only forwarded writes, hold the last forwarded position, step allowance by time (banked), lag trip, a controller-manager stall is a silence, unreadable datagrams never throw, `egm_max_step_scale` in (0, 1) refused, no speedRef on a held position | see PR |
+| H | red-team fixes on top of the above: step limit counts only forwarded writes and is on by default (1.5), hold the last forwarded position, lag trip (`egm_max_lag_deg` / `egm_max_lag_mm`), a controller-manager stall is a silence, unreadable datagrams never throw, `egm_max_step_scale` in (0, 1) refused, no speedRef on a held position, the hold is latched from the measured position | see PR |
 
 ### H: red-team fixes
 
@@ -242,28 +242,35 @@ real or virtual controller are kept, each a small change to the above:
 |---|---|---|
 | step limit counts only writes the managers forwarded (`notePending()` after the write, active channels only) | a write dropped during a gap became "last sent": 2-3 x the limit in one reply on a reversal during a gap | VC: every pause between bursts is longer than the managers' 5 reads |
 | hold the last forwarded position on a release / deactivation | the reply before it stepped the reference back by one reply when a controller stopped at speed | every controller stop mid-move |
-| step allowance by time, banking 6 samples, at most 2 per reply | on a bursty link abb_libegm answers the first message after each pause at once with a write from before it; one sample per reply then followed 82 % of max_velocity (30 deg lag at 175 deg/s, 3.4 deg run-on after the stop); after a stall the queued messages were answered at ~500/s and moved at 2-3 x max_velocity | VC (bursts), a loaded host |
-| lag trip: the position sent more than 5 deg (50 mm) behind the command (after the soft limits) deactivates, which holds what was sent | whatever keeps the step limit behind the command (a bursty link, a gap or a stall at speed) ran on after the controller stopped (up to 93 deg with a one-sample time budget) | VC, Wi-Fi, a loaded host |
+| step limit on by default, `egm_max_step_scale` 1.5 | off by default, the first reply after a gap carried the controller's whole catch-up (up to 11.7 deg in one 4 ms packet) | every link gap |
+| lag trip: the position sent more than `egm_max_lag_deg` (default 10 deg; `egm_max_lag_mm`, default 100 mm, on a linear axis) behind the command (after the soft limits) deactivates, which holds what was sent | whatever keeps the step limit behind the command (a gap or a stall at speed, a link slower than the robot) ran on after the controller stopped (up to 93 deg) | a gap, a loaded host |
 | a controller-manager stall longer than the grace is a silence (deactivate) | queued messages arrive at once after a stall, so the silence was never seen: 62 deg catch-up (in one reply with the step limit off) | a loaded host |
 | a message the managers cannot read never throws out of `read()` (no new message; nothing latched) | the exception stopped ros2_control's calls and abb_libegm repeated the last output with its speedRef (28.6 deg/s) | a robot description that does not match the controller |
 | `egm_max_step_scale` in (0, 1) refused | below 1 the sent position lags a command within max_velocity: 29 deg run-on at 0.25 | a configuration error |
 | speedRef 0 on a held position | a velocity-only claim sent 14 deg/s on a held position | a velocity-only controller |
 
-- **Why the lag trip is 5 deg.** The run-on after a stop is at most the lag,
-  so a few degrees. It must stay above the lag a bursty link causes in
-  normal motion: below 3 deg up to 175 deg/s on a fake link with the VC's
-  pattern; with the VC's longest gap (38 ms) on every 4th burst, 5 deg holds
-  to 150 deg/s and trips at 175 deg/s, while 3 deg already trips at
-  150 deg/s. It acts only with the step limit on (with it off, nothing
-  lags). A command faster than max_velocity is ramped by the soft limits, as
-  before.
-- **Why banked, 2 per reply.** Banking 6 samples (one VC burst cycle) lets
-  the replies of a burst keep up; 2 per reply lets one reply make up for one
-  that carried nothing (unbounded, one reply spent the whole bank, 4.7 deg,
-  once under host load). The largest step per reply on the bursty link
-  (1.4 deg at 175 deg/s) equals what the same link gives with no limit.
-  `egm_max_step_scale` thus means max_velocity per EGM sample on average,
-  at most twice that in one reply.
+| the hold is latched from the measured position (activation, session (re)start, while the robot does not servo on EGM); planned is not read | a controller reporting planned joints all zero would have been sent there: 45 deg | unknown on a real IRC5; never seen on the VC (at rest the two agree to 1e-5 deg) |
+
+- **Step limit at 1.5, one sample's allowance per reply** (as merged
+  upstream). The trajectory checks upstream keep commands within
+  max_velocity, so on a steady wired link normal motion never touches the
+  limit; only a gap does. On a bursty link (a virtual controller: ~6
+  messages every ~24 ms) abb_libegm answers the first message after each
+  pause at once with a write from before it, so 5 of 6 replies carry a step:
+  at 1.0 the reference then followed 82 % of max_velocity; at 1.5 it follows
+  max_velocity. A time-based budget (v3, and a banked one in v4) is not
+  needed on the production link and was dropped.
+- **Lag trip at 10 deg.** Wide enough never to trip in normal use: a
+  command at max_velocity never trips on the steady link (lag below 1 deg),
+  nor on the VC-like bursty link at scale 1.5 (below 2 deg). A 200 ms gap at
+  0.75 x max_velocity (~17 deg) or a 300 ms stall at speed trips. To be
+  tuned from the command-vs-sent gap measured on the robot. It acts only
+  with the step limit on; a command faster than max_velocity is ramped by
+  the soft limits, as before.
+- **Measured hold.** At those points the arm is at rest, so the measured
+  position is the ground truth. With a static servo error the reference
+  moves by that error once at activation (VC: 8e-6 deg); it is never
+  re-sampled while idle.
 
 **Deployment note: EGM port firewall.** abb_libegm does not expose the
 sender's address, and the driver does not tell senders apart. Accept EGM
@@ -291,21 +298,24 @@ stale until the hardware deactivates (lag trip or grace).
 binding the channel to the session's stream by sequence number and time
 stamp (it delayed a new session by 3 messages, so a session after a jog got
 replies with the old position, and a time-stamp irregularity could stop a
-take; the firewall rule covers its cases); a plausibility check on the
-planned position (planned was never zero or missing on the VC; the check
-then caused a 3.8 deg backward step when messages resumed mid-move); a
-re-latch when messages resume after a silence; holding released joints one
+take; the firewall rule covers its cases); a time-based step allowance,
+capped at one sample (v3: the reference followed 50 % of max_velocity on
+a bursty link and ran on 93 deg) or banking 6 samples (v4: not needed on a
+wired link); a plausibility check on the planned position (the check
+caused a 3.8 deg backward step when messages resumed mid-move; the
+measured hold makes it moot); a re-latch when messages resume after a
+silence; holding released joints one
 by one; RAPID UNDEFINED as running; lock-free switch callbacks; the
 `rws_client` constructor changes.
 
 ### Known limits (H)
 - **A new session first seen at seqno >= 50** (its first 50 messages lost) reads as stale until it passes the old session's number. On the VC every session starts at 0 with MCI_STOPPED messages.
 - **Resume blip.** After a gap past the grace, the first reply is abb_libegm's last output (a write from the gap's first 10 ms).
-- **The bank** lets the reference catch up faster than scale x max_velocity for a moment: over a window W at most scale x max_velocity x (W + 24 ms).
-- **The lag trip at full speed** stops a move on an inbound gap longer than 5 deg / speed (29 ms at 175 deg/s).
+- **Backlog after a stall shorter than the grace**: abb_libegm answers the queued messages at ~500 replies/s, each one step, so the reference catches up at up to 2 x scale x max_velocity in wall time, for at most the lag trip's worth (a longer lag trips).
+- **The lag trip at full speed** stops a move on an inbound gap longer than egm_max_lag_deg / speed (57 ms at 175 deg/s with 10 deg).
 
 ### Owner decisions pending
-- `egm_max_step_scale` (default off): enable it, at 1.0 (max velocity per EGM sample)? The lag trip (5 deg, a constant) acts only with it on.
+- `egm_max_lag_deg` (default 10): tune from the command-vs-sent gap measured on the robot.
 - `velocity_command_mode` (default `feedforward`): position_only / scaled, after a tuning matrix on the robot (no oscillation on step trajectories).
 - `egm_loss_grace_ms` (default 50 ms): a Wi-Fi link needed 500 ms; a longer grace only delays the stop on silence.
 
