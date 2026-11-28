@@ -393,7 +393,10 @@ TEST_F(Robustness, LagBeyondTheTripDeactivatesNoRunOn)
   run(250, controller, false);
   EXPECT_FALSE(active_);
   RecordProperty("travel_after_stop_deg", std::to_string(robot_->position()[0] - at_stop));
-  EXPECT_LT(std::abs(robot_->position()[0] - at_stop), 1.0) << "the reference ran on after the controller stopped";
+  // At most what was already forwarded: one reply's allowance (2 samples)
+  // plus one controller cycle (a message arriving between read() and write()).
+  EXPECT_LE(std::abs(robot_->position()[0] - at_stop), (2.0 * VMAX * 0.004 + VMAX * 0.002) / DEG + 1e-6)
+      << "the reference ran on after the controller stopped";
 }
 
 // A stall longer than the grace is a silence: the hardware deactivates
