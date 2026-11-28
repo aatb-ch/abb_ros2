@@ -193,7 +193,7 @@ public:
 
   std::chrono::milliseconds period{ 4 };
 
-private:
+protected:
   void loop()
   {
     sockaddr_in dst{};

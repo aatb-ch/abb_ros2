@@ -182,7 +182,9 @@ TEST_F(HwTest, DeactivationAfterGapHoldsWhatWasSent)
 
 // A new EGM session (sequence number restart) while a controller claims the
 // interfaces, the arm moved in between: the hardware deactivates and holds
-// the new session's position, never the old session's last command.
+// the new session's position, never the old session's last command. As on
+// a virtual controller (RW 6.16), the old session ends with MCI_STOPPED
+// messages and the new one starts with a few before MCI_RUNNING.
 TEST_F(HwTest, RestartWhileClaimedHoldsTheNewSessionPosition)
 {
   startRobot(START);
@@ -199,10 +201,13 @@ TEST_F(HwTest, RestartWhileClaimedHoldsTheNewSessionPosition)
   run(250, controller);
   robot_->setFollow(false);
   const Joints moved{ -5.0, 10.0, -20.0, 30.0, 45.0, -50.0 };
+  robot_->setStates(true, false, true);  // the old session's stop tail
+  run(25, controller);
+  ASSERT_FALSE(active_);
   robot_->setPosition(moved);  // e.g. RAPID moved the arm between sessions
   robot_->newSession();
-  run(100, controller);
-  ASSERT_FALSE(active_);
+  run(10);  // the new session's first messages: MCI_STOPPED
+  robot_->setStates(true, true, true);
   run(10);  // inactive: read() answers EGM
   robot_->clearReplies();
   run(500);
