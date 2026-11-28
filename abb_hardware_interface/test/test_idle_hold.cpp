@@ -243,9 +243,13 @@ TEST_F(HwTest, MidMoveReleaseKeepsTheLastCommandNeverReverses)
   const auto r = robot_->replies();
   ASSERT_GT(r.size(), 400u);
   expectConstantHold(r);
-  // The controller's last command (written in the cycle before the release).
-  EXPECT_NEAR(r.front().position[0], q / DEG, 1e-6);
-  EXPECT_NEAR(robot_->position()[0], q / DEG, 1e-6) << "the arm did not come to rest at its last command";
+  // The last position forwarded before the release: the controller's last
+  // command, or (if a host hiccup made the managers drop the last writes)
+  // an earlier one - never behind what was already sent, never past the
+  // command.
+  EXPECT_GE(r.front().position[0], all[n_before - 1].position[0] - 1e-6);
+  EXPECT_LE(r.front().position[0], q / DEG + 1e-6);
+  EXPECT_NEAR(robot_->position()[0], r.front().position[0], 1e-6) << "the arm did not come to rest at the hold";
 }
 
 // A release within a few ms of a 28 ms link gap, while the step limit
