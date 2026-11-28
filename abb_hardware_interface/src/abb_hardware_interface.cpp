@@ -585,6 +585,7 @@ CallbackReturn ABBSystemHardware::on_activate(const rclcpp_lifecycle::State& /* 
   // A fresh session: supervision starts over.
   const auto now = std::chrono::steady_clock::now();
   channels_.assign(motion_data_.groups.size(), ChannelSupervision{});
+  last_read_ = {};
   superviseSession(now);
   resetStepBudget(now);
   egm_lost_ = false;
@@ -1026,6 +1027,11 @@ void ABBSystemHardware::superviseSession(std::chrono::steady_clock::time_point n
   static constexpr uint32_t SESSION_START_SEQNO = 50;  // first 200 ms of a session
   restarted_ = false;
   new_message_ = false;
+  // A controller manager that did not run read() for longer than the grace
+  // (a stall: nothing answered EGM, messages queued and now arrive at once)
+  // is a silence too.
+  const bool stalled = last_read_ != std::chrono::steady_clock::time_point{} && now - last_read_ > egm_loss_grace_;
+  last_read_ = now;
   if (channels_.size() != motion_data_.groups.size())
   {
     channels_.assign(motion_data_.groups.size(), ChannelSupervision{});
@@ -1109,6 +1115,11 @@ void ABBSystemHardware::superviseSession(std::chrono::steady_clock::time_point n
   {
     egm_lost_ = true;
     why = "a new EGM session started";
+  }
+  else if (stalled)
+  {
+    egm_lost_ = true;
+    why = "the hardware interface did not run for more than " + std::to_string(egm_loss_grace_.count()) + " ms";
   }
   else
   {

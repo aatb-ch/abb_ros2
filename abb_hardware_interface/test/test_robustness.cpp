@@ -387,3 +387,29 @@ TEST_F(Robustness, LagBeyondTheTripDeactivatesNoRunOn)
   RecordProperty("travel_after_trip_deg", std::to_string(robot_->position()[0] - at_trip));
   EXPECT_LT(std::abs(robot_->position()[0] - at_trip), 1.0);
 }
+
+// A stall longer than the grace is a silence: the hardware deactivates
+// instead of catching up (here with the step limit off, the default, so the
+// lag trip does not see it: the catch-up would go out in one reply).
+TEST_F(Robustness, StallLongerThanTheGraceDeactivates)
+{
+  startInjecting(START);
+  robot_->setFollow(true);
+  robot_->start();
+  init({ { "egm_loss_grace_ms", "500" } }, VMAX);
+  ASSERT_TRUE(activate());
+  claim(true);
+  const auto t0 = std::chrono::steady_clock::now();
+  const double q0 = START[0] * DEG;
+  auto controller = [&] {
+    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    command("joint_1", q0 + 0.3 * VMAX * t);
+  };
+  run(250, controller);
+  std::this_thread::sleep_for(800ms);
+  const double after_stall = robot_->position()[0];
+  run(500, controller);
+  EXPECT_FALSE(active_);
+  RecordProperty("travel_after_stall_deg", std::to_string(robot_->position()[0] - after_stall));
+  EXPECT_LT(std::abs(robot_->position()[0] - after_stall), 1.0) << "the motion resumed by itself after the stall";
+}

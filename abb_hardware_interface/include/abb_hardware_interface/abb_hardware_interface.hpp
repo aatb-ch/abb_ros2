@@ -102,6 +102,7 @@ private:
   };
   std::vector<ChannelSupervision> channels_;
   bool restarted_{ false };   // a sequence number restart was seen in this read()
+  std::chrono::steady_clock::time_point last_read_{};   // a longer pause than the grace is a silence
   std::chrono::steady_clock::time_point last_utilization_log_{};
   bool egm_lost_{ false };
   std::string egm_lost_reason_;
