@@ -129,7 +129,9 @@ bursts up to ~900 ms, 1.6 % loss, EGM inter-arrival bunching up to 213 ms.
   catch-up (O2).
 - **Port.** `max_step_per_packet` (scale of max_velocity × EGM period, 0 = off):
   - the command is limited relative to the last command **sent**, i.e. the last
-    write before a new sequence number arrived;
+    write the managers forwarded before a new sequence number arrived (writes
+    dropped while the channel is inactive never reach the robot: counting them
+    as sent let 2x the limit through, 3x on a reversal);
   - an inbound gap longer than the grace holds and deactivates (item 2), never
     extrapolates.
 
@@ -236,6 +238,7 @@ bursts up to ~900 ms, 1.6 % loss, EGM inter-arrival bunching up to 213 ms.
 
 ### Known limits (not fixed here)
 - **Lost replies.** If the link drops replies while robot messages still arrive (e.g. at the start of a blackout), the robot can see more than one step at once. The step limit is relative to what the driver sent; the robot's own EGM speed supervision (`\MaxSpeedDeviation`) is the complement.
+- **A message arriving between `read()` and `write()`** is answered by abb_libegm with the previous write, while the driver counts the next one as sent: the step limit can then let one controller cycle of motion more through (seen in about 1 of 100 fake-robot gap tests under VM scheduling jitter; at most 1.5x the limit at full speed and 500 Hz). The managers expose no arrival time, so this is not corrected.
 - **The first reply after a gap** can carry a write from the gap's first 10 ms (the managers forward writes until 5 reads without a new message). Bounded by 5 controller cycles of motion, or one step with the step limit.
 - **Deferred:** EGM state as state interfaces (ROS 1 `abb_egm_state_controller`); an RWS poll failure publishes the all-false default state (as ROS 1).
 

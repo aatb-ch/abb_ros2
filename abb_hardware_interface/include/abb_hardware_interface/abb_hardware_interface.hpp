@@ -159,10 +159,13 @@ private:
   std::string published_why_;  // realtime copy (lock only on a change)
 
   // Per-sent-packet step limit only (egm_max_step_scale > 0): what the robot
-  // actually got. The robot sends its next message only after our reply to
-  // the previous one, so when a new sequence number arrives, the last
-  // position written (pending_) went out (last_sent_). During an inbound gap
-  // a controller keeps writing, but none of it is sent.
+  // actually got. pending_ is the last position the managers forwarded to
+  // abb_libegm: they drop writes while a channel is inactive (5 reads without
+  // a new message, e.g. during an inbound gap), and abb_libegm replies with
+  // the last output it got. The robot sends its next message only after our
+  // reply to the previous one, so when a new sequence number arrives,
+  // pending_ went out (last_sent_).
+  void notePending();
   std::vector<double> last_sent_;
   std::vector<double> pending_;
 

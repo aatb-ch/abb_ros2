@@ -757,6 +757,7 @@ void ABBSystemHardware::answerEgmWithHold(double period_s)
   enforceCommandLimits(period_s);
   enforcePacketStep();
   egm_manager_->write(motion_data_);
+  notePending();
 }
 
 void ABBSystemHardware::shapeVelocity()
@@ -788,8 +789,7 @@ void ABBSystemHardware::enforcePacketStep()
   // is caught up at no more than scale x max_velocity; a longer gap ends the
   // session (see superviseSession()). The soft limits' per-cycle step bound
   // stays as it is.
-  if (max_step_scale_ <= 0.0 || last_sent_.size() != command_limits_.size() ||
-      pending_.size() != command_limits_.size())
+  if (max_step_scale_ <= 0.0 || last_sent_.size() != command_limits_.size())
   {
     return;
   }
@@ -814,7 +814,6 @@ void ABBSystemHardware::enforcePacketStep()
             joint.command.position = pos;
           }
         }
-        pending_[k] = joint.command.position;
         ++k;
       }
     }
@@ -829,6 +828,33 @@ void ABBSystemHardware::enforcePacketStep()
                    what.c_str());
     }
   }
+}
+
+void ABBSystemHardware::notePending()
+{
+  // After each write to the managers: only what they forwarded to abb_libegm
+  // (channel active) can go out with the next reply. A write dropped during
+  // an inbound gap never reaches the robot, so it is no base for the step
+  // limit: the robot still has the last one forwarded.
+  if (max_step_scale_ <= 0.0)
+  {
+    return;
+  }
+  if (pending_.size() != command_limits_.size())
+  {
+    pending_ = last_sent_;
+  }
+  size_t k = 0;
+  for (const auto& group : motion_data_.groups)
+    for (const auto& unit : group.units)
+      for (const auto& joint : unit.joints)
+      {
+        if (k < pending_.size() && group.egm_channel_data.is_active)
+        {
+          pending_[k] = joint.command.position;
+        }
+        ++k;
+      }
 }
 
 void ABBSystemHardware::trackSession()
@@ -1086,6 +1112,7 @@ return_type ABBSystemHardware::write(const rclcpp::Time& /*time*/, const rclcpp:
   enforceCommandLimits(period.seconds());
   enforcePacketStep();
   egm_manager_->write(motion_data_);
+  notePending();
   return return_type::OK;
 }
 
