@@ -748,6 +748,14 @@ void ABBSystemHardware::holdLastCommand()
   // by one reply's motion when a controller stops at speed.
   hold_position_ = pending_.size() == last_sent_.size() ? pending_ : last_sent_;
   hold_valid_ = true;
+  // The soft limits' per-cycle bound starts from the hold, not from the
+  // released controller's last command (ahead of what was sent when the
+  // step limit held it back): the reference would overshoot the hold and
+  // come back.
+  for (size_t k = 0; k < command_limits_.size() && k < hold_position_.size(); ++k)
+  {
+    command_limits_[k].last_position = hold_position_[k];
+  }
   applyHold();
 }
 

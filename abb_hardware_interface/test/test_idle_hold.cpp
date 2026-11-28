@@ -247,3 +247,41 @@ TEST_F(HwTest, MidMoveReleaseKeepsTheLastCommandNeverReverses)
   EXPECT_NEAR(r.front().position[0], q / DEG, 1e-6);
   EXPECT_NEAR(robot_->position()[0], q / DEG, 1e-6) << "the arm did not come to rest at its last command";
 }
+
+// A release within a few ms of a 28 ms link gap, while the step limit
+// (default 1.5) holds the position sent behind the command: the robot
+// keeps the last position forwarded, and no reply goes past it (the soft
+// limits' per-cycle bound must not start from the released command).
+TEST_F(HwTest, ReleaseRightAfterAGapNeverPassesTheHold)
+{
+  startRobot(START);
+  robot_->setFollow(true);
+  robot_->start();
+  init({ { "egm_loss_grace_ms", "500" } });
+  ASSERT_TRUE(activate());
+  claim(true);
+  double q = START[0] * DEG;
+  auto controller = [&] {
+    q += 1.5 * 0.002;  // 1.5 rad/s, 0.75 x max_velocity
+    command("joint_1", q);
+  };
+  run(200, controller);
+  robot_->setSending(false);
+  run(14, controller);  // 28 ms gap: ~2.4 deg of lag
+  robot_->setSending(true);
+  run(2, controller);
+  const size_t n_before = robot_->replies().size();
+  claim(false);
+  run(250);
+  const auto all = robot_->replies();
+  ASSERT_GT(all.size(), n_before + 50);
+  const double hold = all.back().position[0];
+  double highest = -1e9;
+  for (size_t k = n_before; k < all.size(); ++k)
+  {
+    highest = std::max(highest, all[k].position[0]);
+  }
+  RecordProperty("overshoot_deg", std::to_string(highest - hold));
+  EXPECT_LE(highest, hold + 1e-6) << "a reply went past the hold and came back";
+  EXPECT_LT(hold, q / DEG) << "the test should release while lagging";
+}
