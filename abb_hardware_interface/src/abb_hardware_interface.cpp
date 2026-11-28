@@ -26,7 +26,6 @@ namespace abb_hardware_interface
 {
 static constexpr size_t NUM_CONNECTION_TRIES = 100;
 static const rclcpp::Logger LOGGER = rclcpp::get_logger("ABBSystemHardware");
-static const std::string NOT_ACTIVE{ "the hardware is not active" };
 
 // The joint names from the robot controller description carry a mechanical
 // unit prefix (e.g. "ROB_1_joint_1"); the interfaces are exported under the
@@ -72,17 +71,6 @@ CallbackReturn ABBSystemHardware::on_init(const hardware_interface::HardwareInfo
   if (step_it != info_.hardware_parameters.end())
   {
     max_step_scale_ = std::stod(step_it->second);
-    // Below 1 the limit is slower than a command within max_velocity: the
-    // sent position falls behind and keeps moving after the controller
-    // stopped (29 deg over 1 s at 0.25 in a test). Refused.
-    if (!(max_step_scale_ == 0.0 || max_step_scale_ >= 1.0))
-    {
-      RCLCPP_FATAL(LOGGER,
-                   "egm_max_step_scale %s: expected 0 (off) or >= 1 (below 1 the sent position lags a command within "
-                   "max_velocity and runs on after the controller stopped)",
-                   step_it->second.c_str());
-      return CallbackReturn::ERROR;
-    }
   }
   if (max_step_scale_ > 0.0)
   {
@@ -189,19 +177,40 @@ CallbackReturn ABBSystemHardware::on_init(const hardware_interface::HardwareInfo
       return CallbackReturn::ERROR;
     }
 
-    // Get robot controller description from RWS. Bounded (5 attempts, as the
-    // ROS 1 driver's RWS node), not waiting indefinitely: an endless retry kept
-    // a start-up hostage when the controller's session table was full. The
-    // manager (and its RWS session, logged out by librws when it is destroyed)
-    // lives only for this block.
-    try
+    // Get robot controller description from RWS. The manager (and its RWS
+    // session, logged out by librws when it is destroyed) lives only for
+    // this block. Bounded, as in the ROS 1 driver (30 s for the description):
+    // waiting forever kept retrying - and holding a start-up hostage - when
+    // the controller's session table was full ("503 Too many sessions").
+    const auto nick_it = info_.hardware_parameters.find("rws_robot_nickname");
+    const std::string nickname = nick_it == info_.hardware_parameters.end() ? "IRB1200" : nick_it->second;
+    static constexpr auto RWS_TIMEOUT = std::chrono::seconds(30);
+    const auto deadline = std::chrono::steady_clock::now() + RWS_TIMEOUT;
+    bool described = false;
     {
       abb::robot::RWSManager rws_manager(rws_ip, rws_port, "Default User", "robotics");
-      robot_controller_description_ = abb::robot::utilities::establishRWSConnection(rws_manager, "IRB1200", false);
+      while (rclcpp::ok() && !described)
+      {
+        try
+        {
+          robot_controller_description_ = rws_manager.collectAndParseSystemData(nickname);
+          described = true;
+        }
+        catch (const std::exception& e)
+        {
+          if (std::chrono::steady_clock::now() >= deadline)
+          {
+            RCLCPP_FATAL(LOGGER, "No robot controller description via RWS within %ld s: %s",
+                         static_cast<long>(RWS_TIMEOUT.count()), e.what());
+            return CallbackReturn::ERROR;
+          }
+          RCLCPP_WARN(LOGGER, "RWS connection failed (%s), retrying", e.what());
+          rclcpp::sleep_for(1s);
+        }
+      }
     }
-    catch (const std::exception& e)
+    if (!described)
     {
-      RCLCPP_FATAL(LOGGER, "No robot controller description via RWS: %s", e.what());
       return CallbackReturn::ERROR;
     }
   }
@@ -319,11 +328,8 @@ CallbackReturn ABBSystemHardware::on_init(const hardware_interface::HardwareInfo
     for (const auto& unit : group.units)
       for (const auto& joint : unit.joints)
         joint_names_.push_back(urdfJointName(joint.name, info_.joints));
-  if (joint_names_.size() > 64)
-  {
-    RCLCPP_FATAL(LOGGER, "%zu joints: at most 64 supported", joint_names_.size());
-    return CallbackReturn::ERROR;
-  }
+  claimed_position_.assign(joint_names_.size(), false);
+  claimed_velocity_.assign(joint_names_.size(), false);
 
   return CallbackReturn::SUCCESS;
 }
@@ -554,13 +560,10 @@ CallbackReturn ABBSystemHardware::on_activate(const rclcpp_lifecycle::State& /* 
   // message and not from one that is hundreds of ms old.
   drainEgm();
 
-  // No controller claims anything yet: hold where the robot is, latched
-  // once. A controller activated afterwards starts from it.
-  claimed_position_ = 0;
-  claimed_velocity_ = 0;
-  rt_position_claims_ = 0;
-  rt_velocity_claims_ = 0;
-  relatch_ = false;
+  // No controller claims anything yet: hold the robot's own reference,
+  // latched once. A controller activated afterwards starts from it.
+  std::fill(claimed_position_.begin(), claimed_position_.end(), false);
+  std::fill(claimed_velocity_.begin(), claimed_velocity_.end(), false);
   latchHold("activation");
   applyHold();
 
@@ -576,21 +579,17 @@ CallbackReturn ABBSystemHardware::on_activate(const rclcpp_lifecycle::State& /* 
   if (!robotReportsRunning(why))
   {
     RCLCPP_ERROR(LOGGER, "Not activating: %s", why.c_str());
-    publishSession(false, why);
     return CallbackReturn::FAILURE;
   }
 
   // A fresh session: supervision starts over.
   const auto now = std::chrono::steady_clock::now();
   channels_.assign(motion_data_.groups.size(), ChannelSupervision{});
-  last_read_ = {};
   superviseSession(now);
-  resetStepBudget(now);
   egm_lost_ = false;
   egm_lost_reason_.clear();
 
   active_ = true;
-  publishSession(true, "");
   RCLCPP_INFO(LOGGER, "ros2_control hardware interface was successfully started!");
 
   return CallbackReturn::SUCCESS;
@@ -599,30 +598,16 @@ CallbackReturn ABBSystemHardware::on_activate(const rclcpp_lifecycle::State& /* 
 CallbackReturn ABBSystemHardware::on_deactivate(const rclcpp_lifecycle::State& /*previous_state*/)
 {
   // ros2_control deactivates the controllers claiming this hardware's
-  // command interfaces along with it: keep the last position forwarded to
-  // the robot (not one written but never sent, e.g. during a link gap, and
-  // not the lagging measured position), drop the velocity. read() keeps
-  // answering EGM with it while inactive. A session restart seen before
-  // still re-latches from the robot (trackSession()).
+  // command interfaces along with it: keep the last position the robot got
+  // (not one written but never sent, e.g. during a link gap), drop the
+  // velocity. read() keeps answering EGM with it while inactive.
   active_ = false;
-  claimed_position_ = 0;
-  claimed_velocity_ = 0;
-  rt_position_claims_ = 0;
-  rt_velocity_claims_ = 0;
-  if (have_states_)
-  {
-    holdLastForwarded(~uint64_t{ 0 }, "deactivation");
-    applyHold();
-  }
-  publishSession(false, NOT_ACTIVE);
+  std::fill(claimed_position_.begin(), claimed_position_.end(), false);
+  std::fill(claimed_velocity_.begin(), claimed_velocity_.end(), false);
+  holdLastCommand();
   return CallbackReturn::SUCCESS;
 }
 
-// The two switch callbacks run on the controller manager's non-realtime
-// thread, possibly while read()/write() run. They share nothing with the
-// realtime thread but atomics (and the refusal reason, under a mutex), as the
-// ROS 1 driver's prepareSwitch() only read the EGM status flags the last read()
-// left (egm_hardware_interface.cpp:287-288).
 return_type ABBSystemHardware::prepare_command_mode_switch(const std::vector<std::string>& start_interfaces,
                                                           const std::vector<std::string>& /*stop_interfaces*/)
 {
@@ -637,14 +622,22 @@ return_type ABBSystemHardware::prepare_command_mode_switch(const std::vector<std
       claims = claims || full_name.rfind(joint + "/", 0) == 0;
     }
   }
-  if (!claims || session_ok_)
+  if (!claims)
   {
     return return_type::OK;
   }
   std::string why;
+  if (!active_)
   {
-    std::lock_guard<std::mutex> lock(session_why_mutex_);
-    why = session_why_;
+    why = "the hardware is not active";
+  }
+  else if (egm_lost_)
+  {
+    why = egm_lost_reason_;
+  }
+  else if (robotReportsRunning(why))
+  {
+    return return_type::OK;
   }
   RCLCPP_ERROR(LOGGER, "Refusing to start a controller: %s", why.c_str());
   return return_type::ERROR;
@@ -653,80 +646,52 @@ return_type ABBSystemHardware::prepare_command_mode_switch(const std::vector<std
 return_type ABBSystemHardware::perform_command_mode_switch(const std::vector<std::string>& start_interfaces,
                                                           const std::vector<std::string>& stop_interfaces)
 {
-  // Only track which joints' interfaces a controller claims; the realtime
-  // thread acts on a release (see syncClaims()).
-  auto mask = [&](const std::vector<std::string>& interfaces, const char* type) {
-    uint64_t m = 0;
+  // Track which joints' interfaces a controller claims. When the last
+  // position claim goes away, the robot keeps the last position it got (no
+  // re-sampling) but no longer a velocity: a controller stopped mid-motion
+  // would otherwise leave its last speed reference behind.
+  const bool claimed_before = anyPositionClaimed();
+  auto update = [&](const std::vector<std::string>& interfaces, bool claim) {
     for (const auto& full_name : interfaces)
     {
       for (size_t k = 0; k < joint_names_.size(); ++k)
       {
-        if (full_name == joint_names_[k] + "/" + type)
+        if (full_name == joint_names_[k] + "/" + hardware_interface::HW_IF_POSITION)
         {
-          m |= uint64_t{ 1 } << k;
+          claimed_position_[k] = claim;
+        }
+        else if (full_name == joint_names_[k] + "/" + hardware_interface::HW_IF_VELOCITY)
+        {
+          claimed_velocity_[k] = claim;
         }
       }
     }
-    return m;
   };
-  claimed_position_ &= ~mask(stop_interfaces, hardware_interface::HW_IF_POSITION);
-  claimed_velocity_ &= ~mask(stop_interfaces, hardware_interface::HW_IF_VELOCITY);
-  claimed_position_ |= mask(start_interfaces, hardware_interface::HW_IF_POSITION);
-  claimed_velocity_ |= mask(start_interfaces, hardware_interface::HW_IF_VELOCITY);
+  update(stop_interfaces, false);
+  update(start_interfaces, true);
+  if (claimed_before && !anyPositionClaimed())
+  {
+    holdLastCommand();
+  }
   return return_type::OK;
 }
 
-void ABBSystemHardware::syncClaims()
+bool ABBSystemHardware::anyPositionClaimed() const
 {
-  // Realtime thread: take over the claims. When a controller released a
-  // joint's position (e.g. stopped mid-move), that joint keeps the last
-  // position forwarded to the robot (the reference never reverses), with no
-  // speed reference; the other joints keep theirs.
-  const uint64_t position = claimed_position_;
-  const uint64_t velocity = claimed_velocity_;
-  const uint64_t released = rt_position_claims_ & ~position;
-  if (released != 0 && have_states_)
-  {
-    holdLastForwarded(released, "controller released");
-  }
-  rt_position_claims_ = position;
-  rt_velocity_claims_ = velocity;
-}
-
-void ABBSystemHardware::publishSession(bool ok, const std::string& why)
-{
-  // For prepare_command_mode_switch(); the reason only changes on events.
-  if (ok != session_ok_ || why != published_why_)
-  {
-    published_why_ = why;
-    std::lock_guard<std::mutex> lock(session_why_mutex_);
-    session_why_ = why;
-  }
-  session_ok_ = ok;
+  return std::find(claimed_position_.begin(), claimed_position_.end(), true) != claimed_position_.end();
 }
 
 void ABBSystemHardware::latchHold(const char* why)
 {
   // The hold target is the robot's OWN reference (EGM "planned" joints) when
-  // the robot reports it, else the measured position - taken once, at
-  // activation and at an EGM session (re)start, when the arm is at rest.
-  // Unlike the ROS 1 driver (command = measured position on every read), it
-  // is never re-sampled while idle: a reference that follows the measurement
-  // each cycle follows encoder noise and servo error, and the arm can creep
-  // or sag. The planned position also has no servo lag.
-  // The planned position is used only where it is plausible: within
-  // PLANNED_TOLERANCE of the measured one (at rest they agree to 1e-5 deg on
-  // a virtual controller) or of the hold it replaces (the arm lags its
-  // reference in motion: planned leads the measured position by up to ~10
-  // deg, and latching the measured one would step the reference back). A
-  // planned position that agrees with neither (e.g. all zero) is never a
-  // target: the measured one is latched.
-  static constexpr double PLANNED_TOLERANCE_RAD = 2.0 * abb::robot::Constants::DEG_TO_RAD;
-  static constexpr double PLANNED_TOLERANCE_M = 0.010;
-  const std::vector<double> previous = hold_valid_ ? hold_position_ : std::vector<double>{};
+  // the robot reports it, else the measured position - taken once. Unlike the
+  // ROS 1 driver (command = measured position on every read), it is never
+  // re-sampled while idle: a reference that follows the measurement each
+  // cycle follows encoder noise and servo error, and the arm can creep or sag.
+  // The planned position also has no servo lag, so latching it during motion
+  // does not step the reference backwards.
   hold_position_.clear();
   bool all_planned = true;
-  std::string implausible;
   for (const auto& group : motion_data_.groups)
   {
     const auto& planned = group.egm_channel_data.input.planned();
@@ -753,14 +718,6 @@ void ABBSystemHardware::latchHold(const char* why)
         }
         ri += is_robot ? 1 : 0;
         ei += is_external ? 1 : 0;
-        const double tolerance = joint.rotational ? PLANNED_TOLERANCE_RAD : PLANNED_TOLERANCE_M;
-        const size_t k = hold_position_.size();
-        const bool near_previous = k < previous.size() && std::abs(p - previous[k]) <= tolerance;
-        if (std::isfinite(p) && !(std::abs(p - joint.state.position) <= tolerance) && !near_previous)
-        {
-          implausible = joint.name;
-          p = std::numeric_limits<double>::quiet_NaN();
-        }
         if (!std::isfinite(p))
         {
           p = joint.state.position;
@@ -771,47 +728,33 @@ void ABBSystemHardware::latchHold(const char* why)
     }
   }
   hold_valid_ = true;
-  // The robot's own reference: no step from here - but only while nothing
-  // claims and the hardware is inactive. Otherwise the step limit keeps
-  // counting from what was sent.
-  if (!active_ && rt_position_claims_ == 0)
-  {
-    last_sent_ = hold_position_;
-    pending_ = hold_position_;
-    resetStepBudget(std::chrono::steady_clock::now());
-  }
+  last_sent_ = hold_position_;  // the robot's own reference: no step from here
+  pending_ = hold_position_;
   if (why)
   {
-    RCLCPP_INFO(LOGGER, "Idle hold latched (%s) from the robot's %s position%s%s", why,
-                all_planned ? "planned (reference)" : "measured", implausible.empty() ? "" : "; planned implausible on ",
-                implausible.c_str());
+    RCLCPP_INFO(LOGGER, "Idle hold latched (%s) from the robot's %s position", why,
+                all_planned ? "planned (reference)" : "measured");
   }
-  else if (!implausible.empty() && !last_implausible_log_)
-  {
-    RCLCPP_WARN(LOGGER, "Idle hold: the robot's planned position is implausible on %s, the measured one is used",
-                implausible.c_str());
-  }
-  last_implausible_log_ = !implausible.empty();
 }
 
-void ABBSystemHardware::holdLastForwarded(uint64_t joints, const char* why)
+void ABBSystemHardware::holdLastCommand()
 {
-  // The given joints keep the last position forwarded to the robot. Without
-  // one (nothing written yet), latch from the robot instead.
-  if (pending_.size() != joint_names_.size() || hold_position_.size() != pending_.size())
+  if (!have_states_ || last_sent_.empty())
   {
-    latchHold(why);
     return;
   }
-  for (size_t k = 0; k < pending_.size(); ++k)
-  {
-    if (joints & (uint64_t{ 1 } << k))
-    {
-      hold_position_[k] = pending_[k];
-    }
-  }
+  hold_position_ = last_sent_;
   hold_valid_ = true;
-  RCLCPP_INFO(LOGGER, "Idle hold (%s): the last position forwarded to the robot", why);
+  applyHold();
+}
+
+void ABBSystemHardware::notePending()
+{
+  pending_.clear();
+  for (const auto& group : motion_data_.groups)
+    for (const auto& unit : group.units)
+      for (const auto& joint : unit.joints)
+        pending_.push_back(joint.command.position);
 }
 
 void ABBSystemHardware::applyHold()
@@ -829,15 +772,11 @@ void ABBSystemHardware::applyHold()
     {
       for (auto& joint : unit.joints)
       {
-        const uint64_t bit = uint64_t{ 1 } << k;
-        // A held position never goes out with a speed reference, also when a
-        // controller claims only the velocity.
-        if (k < hold_position_.size() && !(rt_position_claims_ & bit))
+        if (k < hold_position_.size() && !claimed_position_[k])
         {
           joint.command.position = hold_position_[k];
-          joint.command.velocity = 0.0;
         }
-        if (!(rt_velocity_claims_ & bit))
+        if (k < claimed_velocity_.size() && !claimed_velocity_[k])
         {
           joint.command.velocity = 0.0;
         }
@@ -862,8 +801,8 @@ void ABBSystemHardware::answerEgmWithHold(double period_s)
   }
   enforceCommandLimits(period_s);
   enforcePacketStep();
-  egm_manager_->write(motion_data_);
   notePending();
+  egm_manager_->write(motion_data_);
 }
 
 void ABBSystemHardware::shapeVelocity()
@@ -885,33 +824,17 @@ void ABBSystemHardware::shapeVelocity()
         joint.command.velocity *= scale;
 }
 
-void ABBSystemHardware::resetStepBudget(std::chrono::steady_clock::time_point now)
-{
-  step_budget_.resize(command_limits_.size());
-  for (size_t k = 0; k < command_limits_.size(); ++k)
-  {
-    step_budget_[k] = max_step_scale_ * command_limits_[k].max_velocity * sample_time_s_;
-  }
-  last_reply_ = now;
-}
-
 void ABBSystemHardware::enforcePacketStep()
 {
   // Limit the step per EGM reply relative to the reply actually SENT before
   // (not to the last position written: during an inbound gap the controller
   // keeps writing, nothing is sent, and the first reply after the gap would
   // carry the whole catch-up - up to 11.7 deg in one 4 ms packet was seen on
-  // a virtual controller). The allowance is by time, not per reply
-  // (step_budget_, refilled in read() at scale x max_velocity x the time
-  // since the previous reply, at most one robot sample's worth): after a
-  // stall or a burst, abb_libegm answers queued messages at the controller
-  // rate (~500 replies/s, not 250), and a per-reply step let the reference
-  // move at 2-3 x max_velocity. With this limit, a gap shorter than the loss
-  // grace is caught up at no more than scale x max_velocity; a longer gap
-  // ends the session (see superviseSession()). The soft limits' per-cycle
-  // step bound stays as it is.
-  if (max_step_scale_ <= 0.0 || last_sent_.size() != command_limits_.size() ||
-      step_budget_.size() != command_limits_.size())
+  // a virtual controller). With this limit, a gap shorter than the loss grace
+  // is caught up at no more than scale x max_velocity; a longer gap ends the
+  // session (see superviseSession()). The soft limits' per-cycle step bound
+  // stays as it is.
+  if (max_step_scale_ <= 0.0 || last_sent_.size() != command_limits_.size())
   {
     return;
   }
@@ -927,7 +850,7 @@ void ABBSystemHardware::enforcePacketStep()
         const auto& lim = command_limits_[k];
         if (lim.has_velocity)
         {
-          const double step = step_budget_[k];
+          const double step = max_step_scale_ * lim.max_velocity * sample_time_s_;
           const double pos = std::clamp(joint.command.position, last_sent_[k] - step, last_sent_[k] + step);
           if (pos != joint.command.position)
           {
@@ -936,6 +859,7 @@ void ABBSystemHardware::enforcePacketStep()
             joint.command.position = pos;
           }
         }
+        pending_[k] = joint.command.position;
         ++k;
       }
     }
@@ -952,30 +876,6 @@ void ABBSystemHardware::enforcePacketStep()
   }
 }
 
-void ABBSystemHardware::notePending()
-{
-  // After each write to the managers: only what they forwarded to abb_libegm
-  // (channel active) can go out with the next reply. A write dropped during
-  // an inbound gap never reaches the robot, so it is neither a hold target
-  // nor a base for the step limit: the robot still has the last one
-  // forwarded.
-  if (pending_.size() != joint_names_.size())
-  {
-    pending_ = last_sent_;
-  }
-  size_t k = 0;
-  for (const auto& group : motion_data_.groups)
-    for (const auto& unit : group.units)
-      for (const auto& joint : unit.joints)
-      {
-        if (k < pending_.size() && group.egm_channel_data.is_active)
-        {
-          pending_[k] = joint.command.position;
-        }
-        ++k;
-      }
-}
-
 void ABBSystemHardware::trackSession()
 {
   // An EGM session (re)starts when the robot reports EGM running + RAPID
@@ -987,16 +887,8 @@ void ABBSystemHardware::trackSession()
   // in the managers) flaps with link jitter and is not a new session.
   std::string why;
   const bool running = !motion_data_.groups.empty() && robotReportsRunning(why);
-  // So does a session whose messages resume after a silence (the hardware
-  // deactivated on it): the robot may have been moved meanwhile, and the
-  // hold from before the silence would drive it back. A restart seen while
-  // a controller claims is latched once it released (the hardware
-  // deactivates on it in this cycle).
-  // While the hardware is active, a latch waits for the deactivation that
-  // the same event causes (write() returns DEACTIVATE in this cycle): a hold
-  // latched while active would replace what the step limit counts from.
-  relatch_ = relatch_ || restarted_ || resumed_;
-  if (rt_position_claims_ == 0 && have_states_ && !active_)
+  const bool restarted = restarted_;
+  if (!anyPositionClaimed() && have_states_)
   {
     if (!running)
     {
@@ -1006,11 +898,10 @@ void ABBSystemHardware::trackSession()
       // session, and that must be where the robot is, not an old target.
       latchHold(nullptr);
     }
-    else if (!session_running_ || relatch_)
+    else if (!session_running_ || restarted)
     {
-      latchHold(resumed_ ? "EGM messages resumed" : "EGM session (re)started");
+      latchHold("EGM session (re)started");
     }
-    relatch_ = false;
   }
   session_running_ = running;
 }
@@ -1024,8 +915,8 @@ void ABBSystemHardware::drainEgm()
   {
     latchHold(nullptr);
     applyHold();
-    egm_manager_->write(motion_data_);
     notePending();
+    egm_manager_->write(motion_data_);
     const auto t0 = std::chrono::steady_clock::now();
     const bool got = egm_manager_->waitForMessage(20);
     const auto waited = std::chrono::steady_clock::now() - t0;
@@ -1053,11 +944,7 @@ bool ABBSystemHardware::robotReportsRunning(std::string& why) const
             abb::egm::wrapper::Status::EGMState_Name(status.egm_state()) + ")";
       return false;
     }
-    // As abb_libegm's statesOk() (egm_base_interface.cpp): RAPID UNDEFINED
-    // counts as running (an EGM bug reports it after a controller restart
-    // although RAPID runs).
-    if (status.rapid_execution_state() != abb::egm::wrapper::Status::RAPID_RUNNING &&
-        status.rapid_execution_state() != abb::egm::wrapper::Status::RAPID_UNDEFINED)
+    if (status.rapid_execution_state() != abb::egm::wrapper::Status::RAPID_RUNNING)
     {
       why = "RAPID is not running (channel '" + channel.name + "')";
       return false;
@@ -1071,106 +958,20 @@ bool ABBSystemHardware::robotReportsRunning(std::string& why) const
   return true;
 }
 
-void ABBSystemHardware::takeSnapshot()
-{
-  snapshot_channels_.resize(motion_data_.groups.size());
-  snapshot_states_.clear();
-  for (size_t g = 0; g < motion_data_.groups.size(); ++g)
-  {
-    const auto& group = motion_data_.groups[g];
-    snapshot_channels_[g] = group.egm_channel_data;
-    for (const auto& unit : group.units)
-      for (const auto& joint : unit.joints)
-        snapshot_states_.push_back(joint.state);
-  }
-  snapshot_valid_ = true;
-}
-
-void ABBSystemHardware::restoreGroup(size_t group_index)
-{
-  // As if the message read last never arrived: the states and channel data
-  // of the previous read().
-  if (!snapshot_valid_ || group_index >= snapshot_channels_.size())
-  {
-    return;
-  }
-  size_t k = 0;
-  for (size_t g = 0; g < motion_data_.groups.size(); ++g)
-  {
-    auto& group = motion_data_.groups[g];
-    if (g == group_index)
-    {
-      group.egm_channel_data = snapshot_channels_[g];
-    }
-    for (auto& unit : group.units)
-      for (auto& joint : unit.joints)
-      {
-        if (g == group_index && k < snapshot_states_.size())
-        {
-          joint.state = snapshot_states_[k];
-        }
-        ++k;
-      }
-  }
-}
-
 void ABBSystemHardware::superviseSession(std::chrono::steady_clock::time_point now)
 {
   // Sequence numbers, per channel. The managers only count reads with an
   // unchanged number (5 reads = 10 ms at 500 Hz, not ~250 ms as in the
-  // synchronous ROS 1 loop), so supervision here is by time. The channel is
-  // bound to the running session's stream of sequence numbers:
-  //  * a higher number whose header time stamp moved on by as many robot
-  //    samples is a new message;
+  // synchronous ROS 1 loop), so supervision here is by time:
+  //  * a higher number is a new message;
   //  * the same number is a duplicate read (the controller manager runs
   //    faster than EGM) or a duplicated datagram: not fresh;
-  //  * a lower number from SESSION_START_SEQNO on is a stale, reordered
-  //    datagram: ignored;
-  //  * anything else (a low number, or a number and time stamp that do not
-  //    match) is not from the running session: another EGM sender on the
-  //    port, a replayed or forged datagram - or a new session (EGM
-  //    restarted). It is ignored; it becomes the session (a restart) only
-  //    once it continued for NEW_SESSION_MESSAGES messages while the bound
-  //    stream was silent for NEW_SESSION_SILENCE robot samples.
-  // An ignored message is undone (states and channel data of the previous
-  // read): it is never a hold target, a state or a step base.
+  //  * a lower number below SESSION_START_SEQNO is a new session (EGM
+  //    restarted); any other lower number is a stale, reordered datagram:
+  //    ignored.
   static constexpr uint32_t SESSION_START_SEQNO = 50;  // first 200 ms of a session
-  static constexpr int NEW_SESSION_MESSAGES = 3;
-  static constexpr double NEW_SESSION_SILENCE = 5.0;  // robot samples
   restarted_ = false;
-  resumed_ = false;
   new_message_ = false;
-  // A controller manager that did not run read() for longer than the grace
-  // (a stall: nothing answered EGM, messages queued) is a silence too, though
-  // queued messages arrive at once.
-  const bool stalled = last_read_ != std::chrono::steady_clock::time_point{} && now - last_read_ > egm_loss_grace_;
-  if (stalled && have_states_)
-  {
-    RCLCPP_WARN(LOGGER, "The hardware interface did not run for %ld ms (more than %ld ms): handled as an EGM silence",
-                static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(now - last_read_).count()),
-                static_cast<long>(egm_loss_grace_.count()));
-    resumed_ = true;
-  }
-  last_read_ = now;
-  // Whether (seqno, stamp_ms) continues a stream last seen at (seqno0,
-  // stamp0): a higher sequence number whose time-stamp step matches it (the
-  // header time stamp is the robot controller's clock, one sample per
-  // message, also across lost datagrams and pauses of the robot). Local time
-  // is no measure: the robot (and a virtual one) sends in bursts. Without
-  // time stamps (0), the sequence number alone.
-  auto continues = [&](uint32_t seqno0, uint32_t stamp0, uint32_t seqno, uint32_t stamp_ms) {
-    if (seqno <= seqno0)
-    {
-      return false;
-    }
-    if (stamp0 == 0 && stamp_ms == 0)
-    {
-      return true;
-    }
-    const double sample_ms = sample_time_s_ * 1000.0;
-    const double dt_ms = static_cast<double>(static_cast<int32_t>(stamp_ms - stamp0));
-    return std::abs(dt_ms - static_cast<double>(seqno - seqno0) * sample_ms) <= sample_ms;
-  };
   if (channels_.size() != motion_data_.groups.size())
   {
     channels_.assign(motion_data_.groups.size(), ChannelSupervision{});
@@ -1185,69 +986,33 @@ void ABBSystemHardware::superviseSession(std::chrono::steady_clock::time_point n
       continue;
     }
     const uint32_t stamp_ms = channel.input.header().time_stamp();
-    if (sup.seen && seqno == sup.seqno + 1 && stamp_ms > sup.stamp_ms && stamp_ms - sup.stamp_ms <= 100)
+    if (!sup.seen || seqno > sup.seqno)
     {
-      // The robot's own sample time: the smallest time-stamp step between
-      // consecutive messages (a pause on the robot side shows up larger).
-      // (EGM samples at 4 ms or slower.)
-      const double dt = std::max(0.004, (stamp_ms - sup.stamp_ms) / 1000.0);
-      if (!sample_time_known_ || dt < sample_time_s_)
+      if (sup.seen && seqno == sup.seqno + 1 && stamp_ms > sup.stamp_ms && stamp_ms - sup.stamp_ms <= 100)
       {
-        sample_time_s_ = dt;
-        sample_time_known_ = true;
+        // The robot's own sample time: the smallest time-stamp step between
+        // consecutive messages (a pause on the robot side shows up larger).
+        // (EGM samples at 4 ms or slower.)
+        const double dt = std::max(0.004, (stamp_ms - sup.stamp_ms) / 1000.0);
+        if (!sample_time_known_ || dt < sample_time_s_)
+        {
+          sample_time_s_ = dt;
+          sample_time_known_ = true;
+        }
       }
-    }
-    if (!sup.seen || continues(sup.seqno, sup.stamp_ms, seqno, stamp_ms))
-    {
       sup.seen = true;
       sup.seqno = seqno;
       sup.stamp_ms = stamp_ms;
       sup.last_new = now;
-      sup.other_count = 0;
       new_message_ = true;
     }
-    else if (seqno == sup.seqno)
+    else if (seqno < sup.seqno && seqno < SESSION_START_SEQNO)
     {
-      // the same message again
-    }
-    else if (seqno < sup.seqno && seqno >= SESSION_START_SEQNO)
-    {
-      restoreGroup(g);  // stale
-    }
-    else if (sup.other_count > 0 && seqno == sup.other_seqno)
-    {
-      restoreGroup(g);  // the same ignored message again
-    }
-    else
-    {
-      const bool same_stream = sup.other_count > 0 && continues(sup.other_seqno, sup.other_stamp_ms, seqno, stamp_ms);
-      sup.other_count = same_stream ? sup.other_count + 1 : 1;
-      sup.other_seqno = seqno;
-      sup.other_stamp_ms = stamp_ms;
-      const double bound_silent_s = std::chrono::duration<double>(now - sup.last_new).count();
-      if (sup.other_count >= NEW_SESSION_MESSAGES && bound_silent_s >= NEW_SESSION_SILENCE * sample_time_s_)
-      {
-        RCLCPP_WARN(LOGGER, "New EGM session on channel '%s' (sequence number %u, was %u)", channel.name.c_str(), seqno,
-                    sup.seqno);
-        sup.seqno = seqno;
-        sup.stamp_ms = stamp_ms;
-        sup.last_new = now;
-        sup.other_count = 0;
-        restarted_ = true;
-        new_message_ = true;
-      }
-      else
-      {
-        if (now - sup.last_ignored_log >= std::chrono::seconds(1))
-        {
-          sup.last_ignored_log = now;
-          RCLCPP_WARN(LOGGER,
-                      "Ignoring an EGM message on channel '%s' (sequence number %u) that does not continue the running "
-                      "session (%u): another EGM sender on the port, a replayed or forged datagram, or a new session",
-                      channel.name.c_str(), seqno, sup.seqno);
-        }
-        restoreGroup(g);
-      }
+      sup.seqno = seqno;
+      sup.stamp_ms = stamp_ms;
+      sup.last_new = now;
+      restarted_ = true;
+      new_message_ = true;
     }
     const bool silent = now - sup.last_new > egm_loss_grace_;
     if (silent != sup.silent)
@@ -1261,7 +1026,6 @@ void ABBSystemHardware::superviseSession(std::chrono::steady_clock::time_point n
       else
       {
         RCLCPP_INFO(LOGGER, "EGM messages on channel '%s' resumed", channel.name.c_str());
-        resumed_ = true;
       }
     }
     // As the ROS 1 driver (egm_hardware_interface.cpp:221-229).
@@ -1292,11 +1056,6 @@ void ABBSystemHardware::superviseSession(std::chrono::steady_clock::time_point n
     egm_lost_ = true;
     why = "a new EGM session started";
   }
-  else if (stalled)
-  {
-    egm_lost_ = true;
-    why = "the hardware interface did not run for more than " + std::to_string(egm_loss_grace_.count()) + " ms";
-  }
   else
   {
     for (size_t g = 0; g < channels_.size(); ++g)
@@ -1318,75 +1077,18 @@ void ABBSystemHardware::superviseSession(std::chrono::steady_clock::time_point n
 
 return_type ABBSystemHardware::read(const rclcpp::Time& /*time*/, const rclcpp::Duration& period)
 {
-  // A message the managers cannot take (e.g. joints the robot description
-  // does not have) throws. Never let it out of read(): ros2_control would
-  // stop calling read()/write() and abb_libegm would repeat the last output,
-  // speed reference included. It counts as no new message (towards a silence
-  // and the deactivation).
-  takeSnapshot();
-  bool got = false;
-  bool failed = false;
-  std::string error;
-  try
-  {
-    got = egm_manager_->read(motion_data_);
-  }
-  catch (const std::exception& e)
-  {
-    failed = true;
-    error = e.what();
-  }
-  catch (...)
-  {
-    failed = true;
-    error = "unknown exception";
-  }
-  const auto now = std::chrono::steady_clock::now();
-  if (failed)
-  {
-    ++read_errors_;
-    for (size_t g = 0; g < motion_data_.groups.size(); ++g)
-    {
-      restoreGroup(g);
-    }
-    if (now - last_read_error_log_ >= std::chrono::seconds(1))
-    {
-      last_read_error_log_ = now;
-      RCLCPP_ERROR(LOGGER, "EGM message ignored, it could not be read (%s); %lu so far", error.c_str(),
-                   static_cast<unsigned long>(read_errors_));
-    }
-  }
-  else if (got)
+  if (egm_manager_->read(motion_data_))
   {
     have_states_ = true;
   }
-  superviseSession(now);
+  superviseSession(std::chrono::steady_clock::now());
   if (new_message_ && pending_.size() == last_sent_.size())
   {
     // The robot only sends its next message after it got our reply to the
     // previous one: whatever was written last went out with that reply.
-    // The step allowance refills by the time since that reply (at most one
-    // robot sample), less the step it took.
-    if (step_budget_.size() == last_sent_.size())
-    {
-      const double dt = std::clamp(std::chrono::duration<double>(now - last_reply_).count(), 0.0, sample_time_s_);
-      for (size_t k = 0; k < step_budget_.size(); ++k)
-      {
-        const double rate = max_step_scale_ * command_limits_[k].max_velocity;
-        const double left = std::max(0.0, step_budget_[k] - std::abs(pending_[k] - last_sent_[k]));
-        step_budget_[k] = std::min(rate * sample_time_s_, left + rate * dt);
-      }
-    }
     last_sent_ = pending_;
-    last_reply_ = now;
   }
-  syncClaims();
   trackSession();
-  {
-    std::string why;
-    const bool running = robotReportsRunning(why);
-    publishSession(active_ && !egm_lost_ && running, !active_ ? NOT_ACTIVE : egm_lost_ ? egm_lost_reason_ : why);
-  }
 
   // ros2_control calls read() but not write() while the hardware is
   // inactive. Answer EGM here then, with the latched target: otherwise
@@ -1414,13 +1116,12 @@ return_type ABBSystemHardware::write(const rclcpp::Time& /*time*/, const rclcpp:
                  egm_lost_reason_.c_str());
     return return_type::DEACTIVATE;
   }
-  syncClaims();
   applyHold();
   shapeVelocity();
   enforceCommandLimits(period.seconds());
   enforcePacketStep();
-  egm_manager_->write(motion_data_);
   notePending();
+  egm_manager_->write(motion_data_);
   return return_type::OK;
 }
 

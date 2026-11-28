@@ -19,12 +19,10 @@
 #include <abb_egm_rws_managers/rws_manager.h>
 #include <abb_hardware_interface/visibility_control.h>
 
-#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -92,13 +90,6 @@ private:
   // Robot-reported states (EGM running, RAPID running, motors on) are
   // checked on every new message and fail at once; only silence (no new
   // sequence number) gets egm_loss_grace_.
-  //
-  // Each channel is bound to the running session: its stream of increasing
-  // sequence numbers. A message that does not continue it (another EGM
-  // sender on the port, a replayed or forged datagram, a stale one) is
-  // ignored as if it never arrived; a new stream replaces the bound one only
-  // once it continued for a few messages while the bound one was silent (a
-  // real session restart). abb_libegm does not expose the sender's address.
   bool robotReportsRunning(std::string& why) const;
   void superviseSession(std::chrono::steady_clock::time_point now);
   struct ChannelSupervision
@@ -108,26 +99,9 @@ private:
     uint32_t stamp_ms{ 0 };
     std::chrono::steady_clock::time_point last_new{};
     bool silent{ false };
-    // a stream that does not continue the bound one (a possible new session)
-    int other_count{ 0 };
-    uint32_t other_seqno{ 0 };
-    uint32_t other_stamp_ms{ 0 };
-    std::chrono::steady_clock::time_point last_ignored_log{};
   };
   std::vector<ChannelSupervision> channels_;
   bool restarted_{ false };   // a sequence number restart was seen in this read()
-  bool resumed_{ false };     // messages resumed after a silence (> egm_loss_grace_) in this read()
-  // read() runs at the controller rate; a longer pause than the grace (the
-  // controller manager stalled) counts as a silence, though messages queued.
-  std::chrono::steady_clock::time_point last_read_{};
-  // What the previous read() left, to ignore a message (or a read that threw).
-  void takeSnapshot();
-  void restoreGroup(size_t g);
-  std::vector<abb::robot::EGMChannelData> snapshot_channels_;
-  std::vector<abb::robot::MotionData::JointState> snapshot_states_;
-  bool snapshot_valid_{ false };
-  uint64_t read_errors_{ 0 };
-  std::chrono::steady_clock::time_point last_read_error_log_{};
   std::chrono::steady_clock::time_point last_utilization_log_{};
   bool egm_lost_{ false };
   std::string egm_lost_reason_;
@@ -151,66 +125,40 @@ private:
   std::chrono::steady_clock::time_point last_limit_log_{};
 
   // Idle hold: while no controller claims a joint's position command
-  // interface, the robot gets a constant target with velocity 0, never
-  // re-sampled while the robot servos on it:
-  // * after a controller release or a deactivation (also on EGM silence),
-  //   the last position forwarded to the robot - what abb_libegm sends with
-  //   its next reply anyway. The arm lags its command, so its measured
-  //   position would step the reference backwards;
-  // * at activation, when an EGM session starts or restarts, and when its
-  //   messages resume after a silence, latched ONCE from the robot's own
-  //   reference (EGM "planned" joints, else the measured position): the arm
-  //   may have been moved in between, and an old target would drive it back.
-  // While the hardware is inactive, read() answers EGM with it.
+  // interface, the robot gets a constant target with velocity 0 - the last
+  // command (after a controller release / deactivation), re-latched ONCE
+  // from the robot's own reference at activation and at every EGM session
+  // (re)start. Never re-sampled while the robot servos on it. While the
+  // hardware is inactive, read() answers EGM with it.
   void latchHold(const char* why);
-  void holdLastForwarded(uint64_t joints, const char* why);
+  void holdLastCommand();
   void applyHold();
   void answerEgmWithHold(double period_s);
   void trackSession();
   void drainEgm();
+  bool anyPositionClaimed() const;
   std::vector<std::string> joint_names_;   // exported names, motion_data_ order
   std::vector<double> hold_position_;      // latched target [rad or m]
   bool hold_valid_{ false };
+  std::vector<bool> claimed_position_;
+  std::vector<bool> claimed_velocity_;
   bool active_{ false };
   bool have_states_{ false };
   bool session_running_{ false };
-  bool relatch_{ false };   // a session restart / resume not yet latched from the robot
-  bool last_implausible_log_{ false };
 
-  // Shared with the non-realtime switch thread (prepare/perform_command_mode_switch),
-  // nothing else is: the claimed command interfaces (bit k = joint k) and
-  // whether a controller may start now (published by read()).
-  void syncClaims();   // realtime: take over the claims, hold on a release
-  void publishSession(bool ok, const std::string& why);
-  std::atomic<uint64_t> claimed_position_{ 0 };
-  std::atomic<uint64_t> claimed_velocity_{ 0 };
-  uint64_t rt_position_claims_{ 0 };   // the realtime thread's copy
-  uint64_t rt_velocity_claims_{ 0 };
-  std::atomic<bool> session_ok_{ false };
-  std::mutex session_why_mutex_;
-  std::string session_why_;    // under session_why_mutex_
-  std::string published_why_;  // realtime copy (lock only on a change)
-
-  // What the robot actually got (the hold source after a release, and the
-  // base of the step limit). pending_ is the last position the managers
-  // forwarded to abb_libegm: they drop writes while a channel is inactive (5
-  // reads without a new message, e.g. during an inbound gap), and abb_libegm
-  // replies with the last output it got. The robot sends its next message
-  // only after our reply to the previous one, so when a new sequence number
-  // arrives, pending_ went out (last_sent_).
+  // What the robot actually got: the robot sends its next message only after
+  // our reply to the previous one, so when a new sequence number arrives,
+  // the last position written (pending_) went out (last_sent_). During an
+  // inbound gap a controller keeps writing, but none of it is sent.
   void notePending();
   std::vector<double> last_sent_;
   std::vector<double> pending_;
 
   // Per-sent-packet step limit (egm_max_step_scale > 0; off by default): the
-  // position sent may move from the position SENT with the previous EGM
-  // reply by at most scale x max_velocity x the time between the replies,
-  // and by at most one robot sample's worth in one reply (step_budget_).
+  // position sent may differ from the position SENT with the previous EGM
+  // reply by at most scale x max_velocity x the robot's sample time.
   void enforcePacketStep();
-  void resetStepBudget(std::chrono::steady_clock::time_point now);
   double max_step_scale_{ 0.0 };
-  std::vector<double> step_budget_;   // per joint [rad or m]
-  std::chrono::steady_clock::time_point last_reply_{};
   bool new_message_{ false };       // a new sequence number in this read()
   double sample_time_s_{ 0.004 };   // from the robot's header time stamps (4 ms until known)
   bool sample_time_known_{ false };

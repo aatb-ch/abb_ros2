@@ -98,13 +98,6 @@ public:
     egm_running_ = egm_running;
     rapid_running_ = rapid_running;
   }
-  // RAPID reported as UNDEFINED although it runs (an EGM bug after a
-  // controller restart; the robot still servos on EGM).
-  void setRapidUndefined(bool undefined)
-  {
-    std::lock_guard<std::mutex> l(m_);
-    rapid_undefined_ = undefined;
-  }
   // false = the robot stops sending (an inbound gap / lost link).
   void setSending(bool sending)
   {
@@ -120,14 +113,11 @@ public:
   {
     stale_back_ = back;
   }
-  // The next message starts a new EGM session (seqno 0). Replies still in
-  // flight for the old session's messages are not applied (a real controller
-  // ends a session before it starts the next one).
+  // The next message starts a new EGM session (seqno 0).
   void newSession()
   {
     std::lock_guard<std::mutex> l(m_);
     seqno_ = 0;
-    ignore_until_ = std::chrono::steady_clock::now() + 3 * period;
   }
   // true = the arm moves to each commanded position (at most max_speed_dps).
   void setFollow(bool follow, double max_speed_dps = 1e9)
@@ -193,7 +183,7 @@ public:
 
   std::chrono::milliseconds period{ 4 };
 
-protected:
+private:
   void loop()
   {
     sockaddr_in dst{};
@@ -308,10 +298,8 @@ protected:
     msg.mutable_mcistate()->set_state(egm_running_ ? EgmMCIState_MCIStateType_MCI_RUNNING :
                                                      EgmMCIState_MCIStateType_MCI_STOPPED);
     msg.set_mciconvergencemet(true);
-    msg.mutable_rapidexecstate()->set_state(
-        rapid_undefined_ ? EgmRapidCtrlExecState_RapidCtrlExecStateType_RAPID_UNDEFINED :
-        rapid_running_   ? EgmRapidCtrlExecState_RapidCtrlExecStateType_RAPID_RUNNING :
-                           EgmRapidCtrlExecState_RapidCtrlExecStateType_RAPID_STOPPED);
+    msg.mutable_rapidexecstate()->set_state(rapid_running_ ? EgmRapidCtrlExecState_RapidCtrlExecStateType_RAPID_RUNNING :
+                                                             EgmRapidCtrlExecState_RapidCtrlExecStateType_RAPID_STOPPED);
     msg.set_utilizationrate(utilization_);
     return msg;
   }
@@ -335,8 +323,7 @@ protected:
     }
     std::lock_guard<std::mutex> l(m_);
     r.robot_seqno = last_seqno_;
-    const bool moving = s.planned().joints().joints_size() >= 6 && motors_on_ && egm_running_ &&
-                        (rapid_running_ || rapid_undefined_) && r.stamp >= ignore_until_;
+    const bool moving = s.planned().joints().joints_size() >= 6 && motors_on_ && egm_running_ && rapid_running_;
     if (moving)
     {
       reference_ = r.position;  // the robot's reference follows the EGM command
@@ -371,7 +358,6 @@ protected:
   bool motors_on_{ true };
   bool egm_running_{ true };
   bool rapid_running_{ true };
-  bool rapid_undefined_{ false };
   bool follow_{ false };
   double max_speed_dps_{ 1e9 };
   double utilization_{ 50.0 };
@@ -379,7 +365,6 @@ protected:
   uint32_t tm_ms_{ 0 };
   uint32_t last_seqno_{ 0 };
   uint32_t sent_{ 0 };
-  std::chrono::steady_clock::time_point ignore_until_{};
   std::vector<EgmReply> replies_;
 };
 
