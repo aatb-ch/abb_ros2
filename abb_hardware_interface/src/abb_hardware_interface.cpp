@@ -922,9 +922,12 @@ void ABBSystemHardware::trackSession()
   // in the managers) flaps with link jitter and is not a new session.
   std::string why;
   const bool running = !motion_data_.groups.empty() && robotReportsRunning(why);
-  // A restart seen while a controller claims is latched once it released
-  // (the hardware deactivates on it in this cycle).
-  relatch_ = relatch_ || restarted_;
+  // So does a session whose messages resume after a silence (the hardware
+  // deactivated on it): the robot may have been moved meanwhile, and the
+  // hold from before the silence would drive it back. A restart seen while
+  // a controller claims is latched once it released (the hardware
+  // deactivates on it in this cycle).
+  relatch_ = relatch_ || restarted_ || resumed_;
   if (rt_position_claims_ == 0 && have_states_)
   {
     if (!running)
@@ -937,7 +940,7 @@ void ABBSystemHardware::trackSession()
     }
     else if (!session_running_ || relatch_)
     {
-      latchHold("EGM session (re)started");
+      latchHold(resumed_ ? "EGM messages resumed" : "EGM session (re)started");
     }
     relatch_ = false;
   }
@@ -1013,6 +1016,7 @@ void ABBSystemHardware::superviseSession(std::chrono::steady_clock::time_point n
   //    ignored.
   static constexpr uint32_t SESSION_START_SEQNO = 50;  // first 200 ms of a session
   restarted_ = false;
+  resumed_ = false;
   new_message_ = false;
   if (channels_.size() != motion_data_.groups.size())
   {
@@ -1068,6 +1072,7 @@ void ABBSystemHardware::superviseSession(std::chrono::steady_clock::time_point n
       else
       {
         RCLCPP_INFO(LOGGER, "EGM messages on channel '%s' resumed", channel.name.c_str());
+        resumed_ = true;
       }
     }
     // As the ROS 1 driver (egm_hardware_interface.cpp:221-229).

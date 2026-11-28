@@ -269,3 +269,40 @@ TEST_F(HwTest, ActivationAfterUnansweredPeriodUsesNewestState)
   EXPECT_EQ(maxStep(robot_->replies()), 0.0);
   EXPECT_LT(maxDeviation(robot_->replies(), robot_->reference()), 1e-6);
 }
+
+// Silence only (no robot-reported change seen), the hardware deactivates
+// after the grace; the arm is moved while silent and the SAME session
+// resumes (the sequence number continues) while nothing claims: the robot
+// must get its new position, not the hold from before the silence.
+TEST_F(HwTest, SilenceThenSameSessionResumesHoldsTheNewPosition)
+{
+  startRobot(START);
+  robot_->setFollow(true);
+  robot_->start();
+  init({ { "egm_loss_grace_ms", "100" } });
+  ASSERT_TRUE(activate());
+  claim(true);
+  double q = START[0] * DEG;
+  run(250, [&] {
+    q += 0.5 * 0.002;
+    command("joint_1", q);
+  });
+  robot_->setFollow(false);
+  robot_->setSending(false);
+  run(150);  // 300 ms silence > 100 ms grace
+  ASSERT_FALSE(active_);
+  const Joints moved{ -5.0, 10.0, -20.0, 30.0, 45.0, -50.0 };
+  robot_->setPosition(moved);
+  robot_->clearReplies();
+  robot_->setSending(true);
+  run(500);
+  const auto r = robot_->replies();
+  ASSERT_GT(r.size(), 100u);
+  // The first reply is abb_libegm's last output from before the silence (a
+  // write forwarded in its first 10 ms, see DeactivationAfterGapHoldsWhatWasSent);
+  // the hold cannot replace it before the next message.
+  std::vector<EgmReply> rest(r.begin() + 1, r.end());
+  expectConstantHold(rest);
+  RecordProperty("max_dev_deg", std::to_string(maxDeviation(rest, moved)));
+  EXPECT_LT(maxDeviation(rest, moved), 1e-6) << "resumed with the target from before the silence";
+}

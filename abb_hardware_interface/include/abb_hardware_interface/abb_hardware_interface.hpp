@@ -104,6 +104,7 @@ private:
   };
   std::vector<ChannelSupervision> channels_;
   bool restarted_{ false };   // a sequence number restart was seen in this read()
+  bool resumed_{ false };     // messages resumed after a silence (> egm_loss_grace_) in this read()
   std::chrono::steady_clock::time_point last_utilization_log_{};
   bool egm_lost_{ false };
   std::string egm_lost_reason_;
@@ -133,10 +134,10 @@ private:
   //   the last position forwarded to the robot - what abb_libegm sends with
   //   its next reply anyway. The arm lags its command, so its measured
   //   position would step the reference backwards;
-  // * at activation and when an EGM session starts or restarts, latched
-  //   ONCE from the robot's own reference (EGM "planned" joints, else the
-  //   measured position): the arm may have been moved in between, and an
-  //   old target would drive it back.
+  // * at activation, when an EGM session starts or restarts, and when its
+  //   messages resume after a silence, latched ONCE from the robot's own
+  //   reference (EGM "planned" joints, else the measured position): the arm
+  //   may have been moved in between, and an old target would drive it back.
   // While the hardware is inactive, read() answers EGM with it.
   void latchHold(const char* why);
   void holdLastForwarded(uint64_t joints, const char* why);
@@ -150,7 +151,7 @@ private:
   bool active_{ false };
   bool have_states_{ false };
   bool session_running_{ false };
-  bool relatch_{ false };   // a session restart not yet latched from the robot
+  bool relatch_{ false };   // a session restart / resume not yet latched from the robot
 
   // Shared with the non-realtime switch thread (prepare/perform_command_mode_switch),
   // nothing else is: the claimed command interfaces (bit k = joint k) and

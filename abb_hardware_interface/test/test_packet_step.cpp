@@ -153,3 +153,35 @@ TEST_F(PacketStep, EnabledReversalDuringAGapStaysWithinTheLimit)
   RecordProperty("max_step_x_limit", std::to_string(step / limit));
   EXPECT_LE(step, limit + 1e-6);
 }
+
+// A gap longer than the grace while moving at 0.75 x max velocity: the
+// hardware deactivates, holds what was sent, and re-latches from the robot
+// when the messages resume. No reply, before, during or after, steps more
+// than the limit.
+TEST_F(PacketStep, EnabledGapDeactivationAndResumeStayWithinTheLimit)
+{
+  startRobot(START);
+  robot_->setFollow(true, 20.0);  // the arm lags its command
+  robot_->start();
+  init({ { "egm_max_step_scale", "1.0" }, { "egm_loss_grace_ms", "100" } }, VMAX);
+  ASSERT_TRUE(activate());
+  claim(true);
+  double q = START[0] * DEG;
+  auto controller = [&] {
+    q += 1.5 * 0.002;
+    command("joint_1", q);
+  };
+  run(100, controller);
+  robot_->clearReplies();
+  robot_->setSending(false);
+  run(150, controller);  // 300 ms > 100 ms grace
+  ASSERT_FALSE(active_);
+  robot_->setSending(true);
+  run(250);
+  const auto r = robot_->replies();
+  ASSERT_GT(r.size(), 50u);
+  const double limit = 1.0 * VMAX * 0.004 / DEG;
+  const double step = maxStep(r);
+  RecordProperty("max_step_x_limit", std::to_string(step / limit));
+  EXPECT_LE(step, limit + 1e-6);
+}
