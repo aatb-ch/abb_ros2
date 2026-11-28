@@ -586,6 +586,7 @@ CallbackReturn ABBSystemHardware::on_activate(const rclcpp_lifecycle::State& /* 
   const auto now = std::chrono::steady_clock::now();
   channels_.assign(motion_data_.groups.size(), ChannelSupervision{});
   superviseSession(now);
+  resetStepBudget(now);
   egm_lost_ = false;
   egm_lost_reason_.clear();
 
@@ -730,6 +731,7 @@ void ABBSystemHardware::latchHold(const char* why)
   hold_valid_ = true;
   last_sent_ = hold_position_;  // the robot's own reference: no step from here
   pending_ = hold_position_;
+  resetStepBudget(std::chrono::steady_clock::now());
   if (why)
   {
     RCLCPP_INFO(LOGGER, "Idle hold latched (%s) from the robot's %s position", why,
@@ -841,17 +843,41 @@ void ABBSystemHardware::shapeVelocity()
         joint.command.velocity *= scale;
 }
 
+void ABBSystemHardware::resetStepBudget(std::chrono::steady_clock::time_point now)
+{
+  step_budget_.resize(command_limits_.size());
+  for (size_t k = 0; k < command_limits_.size(); ++k)
+  {
+    step_budget_[k] = max_step_scale_ * command_limits_[k].max_velocity * sample_time_s_;
+  }
+  last_reply_ = now;
+}
+
 void ABBSystemHardware::enforcePacketStep()
 {
   // Limit the step per EGM reply relative to the reply actually SENT before
   // (not to the last position written: during an inbound gap the controller
   // keeps writing, nothing is sent, and the first reply after the gap would
   // carry the whole catch-up - up to 11.7 deg in one 4 ms packet was seen on
-  // a virtual controller). With this limit, a gap shorter than the loss grace
-  // is caught up at no more than scale x max_velocity; a longer gap ends the
-  // session (see superviseSession()). The soft limits' per-cycle step bound
-  // stays as it is.
-  if (max_step_scale_ <= 0.0 || last_sent_.size() != command_limits_.size())
+  // a virtual controller). The allowance accrues with time (step_budget_,
+  // refilled in read() at scale x max_velocity x the time since the previous
+  // reply), banks at most STEP_BANK_SAMPLES robot samples and gives one reply
+  // at most STEP_REPLY_SAMPLES of them:
+  //  * by time, so a backlog that abb_libegm answers at the controller rate
+  //    after a stall (~500 replies/s) moves no faster than scale x
+  //    max_velocity (per reply it moved at 2-3 x);
+  //  * banked, so replies that come in bursts keep up with a command at
+  //    max_velocity: a virtual controller sends ~6 messages every ~24 ms,
+  //    and abb_libegm answers the first one after each pause at once with a
+  //    write from before it, which carries no step (one sample per reply
+  //    followed at most 82 % of max_velocity, and the lag ran on after the
+  //    controller stopped);
+  //  * 2 per reply: a reply may make up for one that carried nothing.
+  // A gap shorter than the loss grace is caught up at this rate; a longer
+  // gap ends the session (see superviseSession()). The soft limits'
+  // per-cycle step bound stays as it is.
+  if (max_step_scale_ <= 0.0 || last_sent_.size() != command_limits_.size() ||
+      step_budget_.size() != command_limits_.size())
   {
     return;
   }
@@ -867,7 +893,8 @@ void ABBSystemHardware::enforcePacketStep()
         const auto& lim = command_limits_[k];
         if (lim.has_velocity)
         {
-          const double step = max_step_scale_ * lim.max_velocity * sample_time_s_;
+          const double step =
+              std::min(step_budget_[k], STEP_REPLY_SAMPLES * max_step_scale_ * lim.max_velocity * sample_time_s_);
           const double pos = std::clamp(joint.command.position, last_sent_[k] - step, last_sent_[k] + step);
           if (pos != joint.command.position)
           {
@@ -1102,7 +1129,18 @@ return_type ABBSystemHardware::read(const rclcpp::Time& /*time*/, const rclcpp::
   {
     // The robot only sends its next message after it got our reply to the
     // previous one: whatever was written last went out with that reply.
+    // The step allowance refills by the time since that reply, less the step
+    // it took.
+    const auto now = std::chrono::steady_clock::now();
+    const double dt = std::max(0.0, std::chrono::duration<double>(now - last_reply_).count());
+    for (size_t k = 0; k < step_budget_.size() && k < pending_.size(); ++k)
+    {
+      const double rate = max_step_scale_ * command_limits_[k].max_velocity;
+      const double left = std::max(0.0, step_budget_[k] - std::abs(pending_[k] - last_sent_[k]));
+      step_budget_[k] = std::min(STEP_BANK_SAMPLES * rate * sample_time_s_, left + rate * dt);
+    }
     last_sent_ = pending_;
+    last_reply_ = now;
   }
   trackSession();
 

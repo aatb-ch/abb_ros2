@@ -13,7 +13,8 @@
 // limitations under the License.
 
 // Per-sent-packet step limit: after an inbound gap the first reply must not
-// carry the catch-up of an open-loop controller.
+// carry the catch-up of an open-loop controller. One reply carries at most
+// STEP_REPLY_SAMPLES (2) robot samples' worth of scale x max_velocity.
 
 #include "hw_test_fixture.hpp"
 
@@ -24,6 +25,7 @@ namespace
 {
 const Joints START{ 10.0, 20.0, -30.0, 40.0, 30.0, -60.0 };  // deg
 constexpr double VMAX = 2.0;                                  // rad/s (URDF limit in the fixture)
+constexpr double REPLY_SAMPLES = 2.0;                         // STEP_REPLY_SAMPLES
 }
 
 class PacketStep : public HwTest
@@ -69,7 +71,7 @@ TEST_F(PacketStep, EnabledNoReplyStepsMoreThanTheLimit)
 {
   const double step = gapStep({ { "egm_max_step_scale", "1.0" } });
   RecordProperty("max_step_deg", std::to_string(step));
-  EXPECT_LE(step, 1.0 * VMAX * 0.004 / DEG + 1e-6);
+  EXPECT_LE(step, REPLY_SAMPLES * 1.0 * VMAX * 0.004 / DEG + 1e-6);
 }
 
 // Below the limit, the limit changes nothing.
@@ -121,7 +123,7 @@ TEST_F(PacketStep, EnabledMotionStartingDuringAGapStaysWithinTheLimit)
   robot_->setSending(true);
   run(100, controller);
   ASSERT_TRUE(active_);
-  const double limit = 1.0 * VMAX * 0.004 / DEG;
+  const double limit = REPLY_SAMPLES * 1.0 * VMAX * 0.004 / DEG;
   const double step = maxStep(robot_->replies());
   RecordProperty("max_step_x_limit", std::to_string(step / limit));
   EXPECT_LE(step, limit + 1e-6);
@@ -148,7 +150,7 @@ TEST_F(PacketStep, EnabledReversalDuringAGapStaysWithinTheLimit)
   robot_->setSending(true);
   run(100, controller);
   ASSERT_TRUE(active_);
-  const double limit = 1.0 * VMAX * 0.004 / DEG;
+  const double limit = REPLY_SAMPLES * 1.0 * VMAX * 0.004 / DEG;
   const double step = maxStep(robot_->replies());
   RecordProperty("max_step_x_limit", std::to_string(step / limit));
   EXPECT_LE(step, limit + 1e-6);
