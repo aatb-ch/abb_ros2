@@ -188,6 +188,8 @@ TEST_F(Robustness, LowSequenceNumberIsANewSessionAtOnce)
   init({ { "egm_max_step_scale", "1.0" }, { "egm_loss_grace_ms", "500" } }, VMAX);
   ASSERT_TRUE(activate());
   run(250);
+  robot_->setSending(false);  // the injected datagram is then the newest message
+  run(5);
   robot_->clearReplies();
   robot().inject(3, START, START);
   int cycles = 0;
@@ -199,6 +201,7 @@ TEST_F(Robustness, LowSequenceNumberIsANewSessionAtOnce)
   EXPECT_FALSE(active_);
   RecordProperty("cycles_to_deactivate", std::to_string(cycles));
   EXPECT_LE(cycles, 3);
+  robot_->setSending(true);
   run(250);
   EXPECT_LT(maxDevJ1(robot_->replies(), START[0]), 1e-6);
 }
@@ -362,10 +365,11 @@ TEST_F(Robustness, FastMotionStallDeactivatesInsteadOfCatchingUp)
   }
 }
 
-// The lag trip: a command faster than the step limit lets through (here
-// 1.5 x max_velocity at scale 1.0) makes the position sent fall behind;
-// beyond the lag trip the hardware deactivates, so nothing runs on after
-// the controller stops.
+// The lag trip: a link gap at speed (shorter than the grace) leaves the
+// position sent behind the command, by more than the trip; the controller
+// stops right after the gap. The hardware deactivates and holds what was
+// sent, so nothing runs on after the stop (without the trip the reference
+// would catch up the lag after the controller stopped).
 TEST_F(Robustness, LagBeyondTheTripDeactivatesNoRunOn)
 {
   startInjecting(START);
@@ -375,17 +379,21 @@ TEST_F(Robustness, LagBeyondTheTripDeactivatesNoRunOn)
   ASSERT_TRUE(activate());
   claim(true);
   double q = START[0] * DEG;
+  double v = 0.75 * VMAX;
   auto controller = [&] {
-    q += 1.5 * VMAX * 0.002;
+    q += v * 0.002;
     command("joint_1", q);
   };
-  run(500, controller);
+  run(100, controller, false);
+  robot_->setSending(false);
+  run(50, controller, false);  // 100 ms gap: ~8.6 deg of lag
+  v = 0.0;                     // the controller stops
+  robot_->setSending(true);
+  const double at_stop = robot_->position()[0];
+  run(250, controller, false);
   EXPECT_FALSE(active_);
-  const double at_trip = robot_->position()[0];
-  RecordProperty("lag_at_trip_deg", std::to_string(q / DEG - robot_->replies().back().position[0]));
-  run(250);
-  RecordProperty("travel_after_trip_deg", std::to_string(robot_->position()[0] - at_trip));
-  EXPECT_LT(std::abs(robot_->position()[0] - at_trip), 1.0);
+  RecordProperty("travel_after_stop_deg", std::to_string(robot_->position()[0] - at_stop));
+  EXPECT_LT(std::abs(robot_->position()[0] - at_stop), 1.0) << "the reference ran on after the controller stopped";
 }
 
 // A stall longer than the grace is a silence: the hardware deactivates

@@ -97,12 +97,14 @@ TEST_F(HwTest, ControllerReleaseKeepsPositionDropsVelocity)
 }
 
 // A link gap, then the hardware deactivates on silence while the controller
-// had kept advancing: when the link is back, the robot must get the last
-// command it actually got, never the catch-up that was written but not sent.
+// had kept advancing; the arm lags its command (20 deg/s vs 28.6 deg/s).
+// When the link is back the robot must never get the catch-up that was
+// written but not sent, and never a reference behind what it was already
+// sent (the arm's position, ~4 deg behind here, would be).
 TEST_F(HwTest, DeactivationAfterGapHoldsWhatWasSent)
 {
   startRobot(START);
-  robot_->setFollow(true);
+  robot_->setFollow(true, 20.0);
   robot_->start();
   init({ { "egm_loss_grace_ms", "100" } });
   ASSERT_TRUE(activate());
@@ -114,6 +116,7 @@ TEST_F(HwTest, DeactivationAfterGapHoldsWhatWasSent)
   };
   run(250, controller);
   const double before_gap = robot_->replies().back().position[0];
+  ASSERT_GT(before_gap - robot_->position()[0], 3.0) << "the arm should lag its command";
   robot_->setSending(false);
   run(250, controller);  // 0.5 s gap: the controller runs ahead by ~14 deg
   ASSERT_FALSE(active_);
@@ -129,8 +132,16 @@ TEST_F(HwTest, DeactivationAfterGapHoldsWhatWasSent)
   // per-packet step limit bounds it to one step). Everything after: the hold.
   EXPECT_NEAR(r.front().position[0], before_gap, 0.5);
   std::vector<EgmReply> rest(r.begin() + 1, r.end());
-  EXPECT_EQ(maxStep(rest), 0.0);
-  EXPECT_NEAR(rest.front().position[0], before_gap, 0.06) << "the robot got a command that was never sent before";
+  expectConstantHold(rest);
+  double lowest = 1e9;
+  for (const auto& x : r)
+  {
+    lowest = std::min(lowest, x.position[0]);
+  }
+  RecordProperty("backward_step_deg", std::to_string(before_gap - lowest));
+  EXPECT_GE(lowest, before_gap - 1e-6) << "the reference stepped back behind what the robot was already sent";
+  EXPECT_LE(rest.front().position[0], r.front().position[0] + 1e-6)
+      << "the robot got a command that was never sent before";
 }
 
 // The resume snap: a controller drove the arm, the session stopped (RAPID
