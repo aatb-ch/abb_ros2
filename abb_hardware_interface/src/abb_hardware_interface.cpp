@@ -71,6 +71,14 @@ CallbackReturn ABBSystemHardware::on_init(const hardware_interface::HardwareInfo
   if (step_it != info_.hardware_parameters.end())
   {
     max_step_scale_ = std::stod(step_it->second);
+    // Below 1 the limit is slower than a command within max_velocity: the
+    // sent position falls behind and keeps moving after the controller
+    // stopped (29 deg over 1 s at 0.25 in a test). Refused.
+    if (!(max_step_scale_ == 0.0 || max_step_scale_ >= 1.0))
+    {
+      RCLCPP_FATAL(LOGGER, "egm_max_step_scale %s: expected 0 (off) or >= 1", step_it->second.c_str());
+      return CallbackReturn::ERROR;
+    }
   }
   if (max_step_scale_ > 0.0)
   {

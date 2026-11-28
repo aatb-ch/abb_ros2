@@ -455,3 +455,28 @@ TEST_F(Robustness, MalformedDatagramDoesNotThrow)
   EXPECT_EQ(maxStep(r), 0.0);
   EXPECT_EQ(r.back().speed[0], 0.0);
 }
+
+// ------------------------------------------------- parameters, data, claims
+// A step scale below 1 lags a command within max_velocity and runs on after
+// the controller stopped: refused at configuration.
+TEST_F(Robustness, StepScaleBelowOneIsRefused)
+{
+  startInjecting(START);
+  for (const char* bad : { "0.25", "0.99", "-1" })
+  {
+    abb_hardware_interface::ABBSystemHardware hw;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    EXPECT_EQ(hw.on_init(makeInfo(port_, { { "egm_max_step_scale", bad } }, VMAX)), CallbackReturn::ERROR) << bad;
+#pragma GCC diagnostic pop
+  }
+  for (const char* good : { "0", "1", "1.5" })
+  {
+    abb_hardware_interface::ABBSystemHardware hw;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    EXPECT_EQ(hw.on_init(makeInfo(port_ + 500, { { "egm_max_step_scale", good } }, VMAX)), CallbackReturn::SUCCESS)
+        << good;
+#pragma GCC diagnostic pop
+  }
+}
