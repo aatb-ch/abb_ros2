@@ -159,13 +159,13 @@ private:
   std::vector<double> last_sent_;
   std::vector<double> pending_;
 
-  // Per-sent-packet step limit (egm_max_step_scale > 0; off by default): the
+  // Per-sent-packet step limit (egm_max_step_scale, default 1.5; 0 = off): the
   // position sent may differ from the position SENT with the previous EGM
   // reply by at most scale x max_velocity x the robot's sample time.
   static constexpr double LAG_TRIP_DEG = 5.0;   // lag trip, rotational joints
   static constexpr double LAG_TRIP_M = 0.05;    // lag trip, linear joints
   std::string enforcePacketStep();
-  double max_step_scale_{ 0.0 };
+  double max_step_scale_{ 1.5 };
   bool new_message_{ false };       // a new sequence number in this read()
   double sample_time_s_{ 0.004 };   // from the robot's header time stamps (4 ms until known)
   bool sample_time_known_{ false };

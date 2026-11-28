@@ -404,14 +404,14 @@ TEST_F(Robustness, LagBeyondTheTripDeactivatesNoRunOn)
 }
 
 // A stall longer than the grace is a silence: the hardware deactivates
-// instead of catching up (here with the step limit off, the default, so the
-// lag trip does not see it: the catch-up would go out in one reply).
+// instead of catching up (here with the step limit off, so the lag trip does
+// not see it: the catch-up would go out in one reply).
 TEST_F(Robustness, StallLongerThanTheGraceDeactivates)
 {
   startInjecting(START);
   robot_->setFollow(true);
   robot_->start();
-  init({ { "egm_loss_grace_ms", "500" } }, VMAX);
+  init({ { "egm_max_step_scale", "0" }, { "egm_loss_grace_ms", "500" } }, VMAX);
   ASSERT_TRUE(activate());
   claim(true);
   const auto t0 = std::chrono::steady_clock::now();

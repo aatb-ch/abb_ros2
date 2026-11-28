@@ -66,7 +66,9 @@ CallbackReturn ABBSystemHardware::on_init(const hardware_interface::HardwareInfo
     egm_loss_grace_ = std::chrono::milliseconds(std::stoi(grace_it->second));
   }
 
-  // Per-sent-packet step limit (off unless > 0), see enforcePacketStep().
+  // Per-sent-packet step limit, see enforcePacketStep(). Default 1.5 x
+  // max_velocity per EGM sample: a command within max_velocity never
+  // touches it on a steady link, only a link gap does. 0 = off.
   const auto step_it = info_.hardware_parameters.find("egm_max_step_scale");
   if (step_it != info_.hardware_parameters.end())
   {
@@ -83,6 +85,10 @@ CallbackReturn ABBSystemHardware::on_init(const hardware_interface::HardwareInfo
   if (max_step_scale_ > 0.0)
   {
     RCLCPP_INFO(LOGGER, "Per-packet step limit: %.2f x max_velocity per EGM sample", max_step_scale_);
+  }
+  else
+  {
+    RCLCPP_WARN(LOGGER, "Per-packet step limit off (egm_max_step_scale 0)");
   }
 
   // EGM speedRef feed-forward, see shapeVelocity().

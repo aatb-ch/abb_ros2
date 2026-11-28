@@ -59,11 +59,20 @@ protected:
   }
 };
 
-TEST_F(PacketStep, OffByDefaultTheGapCatchUpGoesOutInOnePacket)
+TEST_F(PacketStep, OffTheGapCatchUpGoesOutInOnePacket)
+{
+  const double step = gapStep({ { "egm_max_step_scale", "0" } });
+  RecordProperty("max_step_deg", std::to_string(step));
+  EXPECT_GT(step, 3.0);  // ~1 rad/s x 64 ms, documents the limit off
+}
+
+// On by default, at 1.5 x max_velocity per EGM sample.
+TEST_F(PacketStep, OnByDefaultAtOnePointFive)
 {
   const double step = gapStep({});
   RecordProperty("max_step_deg", std::to_string(step));
-  EXPECT_GT(step, 3.0);  // ~1 rad/s x 64 ms, documents the default (off)
+  EXPECT_LE(step, 1.5 * VMAX * 0.004 / DEG + 1e-6);
+  EXPECT_GT(step, 1.0 * VMAX * 0.004 / DEG);
 }
 
 TEST_F(PacketStep, EnabledNoReplyStepsMoreThanTheLimit)
