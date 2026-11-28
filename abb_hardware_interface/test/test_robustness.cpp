@@ -1,0 +1,389 @@
+// Copyright 2026 aatb-ch
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Robustness against what the link, the host and the configuration can do:
+// sequence numbers out of order, a stalled controller manager, a command the
+// step limit cannot follow (lag trip), malformed datagrams, unsafe
+// parameters, partial claims. Each test asserts the safe outcome; numbers are
+// recorded as test properties. Datagrams from another sender on the EGM port
+// are kept out by the host firewall (see ANALYSIS.md), not the driver.
+
+#include "hw_test_fixture.hpp"
+
+#include <limits>
+
+using namespace abb_test;
+using namespace std::chrono_literals;
+
+namespace
+{
+const Joints START{ 0.0, 20.0, -30.0, 0.0, 45.0, 0.0 };
+constexpr double VMAX = 2.0;  // rad/s
+
+// The fake robot plus single datagrams with a chosen sequence number and
+// position (sent from another socket).
+class InjectingRobot : public FakeEgmRobot
+{
+public:
+  InjectingRobot(uint16_t port, const Joints& start) : FakeEgmRobot(port, start), port_(port)
+  {
+    other_ = ::socket(AF_INET, SOCK_DGRAM, 0);
+  }
+  ~InjectingRobot()
+  {
+    ::close(other_);
+  }
+  uint32_t seqno()
+  {
+    std::lock_guard<std::mutex> l(m_);
+    return seqno_;
+  }
+  // planned != measured without motion.
+  void setPlannedAndMeasured(const Joints& planned, const Joints& measured)
+  {
+    std::lock_guard<std::mutex> l(m_);
+    position_ = planned;
+    reference_ = planned;
+    for (int i = 0; i < 6; ++i)
+    {
+      sag_[i] = measured[i] - planned[i];
+    }
+  }
+  // One EgmRobot datagram with the given sequence number and joints, with the
+  // robot's next time stamp, optionally with external joints (malformed for
+  // a 6-axis robot).
+  void inject(uint32_t seqno, const Joints& planned, const Joints& measured, int external_joints = 0)
+  {
+    std::string out;
+    {
+      std::lock_guard<std::mutex> l(m_);
+      const auto keep_seq = seqno_;
+      const auto keep_pos = position_;
+      const auto keep_ref = reference_;
+      const auto keep_sag = sag_;
+      const auto keep_tm = tm_ms_;
+      seqno_ = seqno;
+      reference_ = planned;
+      position_ = measured;
+      sag_ = Joints{};
+      auto msg = buildMessage(std::chrono::seconds(1));
+      for (int i = 0; i < external_joints; ++i)
+      {
+        msg.mutable_feedback()->mutable_externaljoints()->add_joints(0.0);
+        msg.mutable_planned()->mutable_externaljoints()->add_joints(0.0);
+      }
+      msg.SerializeToString(&out);
+      seqno_ = keep_seq;
+      position_ = keep_pos;
+      reference_ = keep_ref;
+      sag_ = keep_sag;
+      tm_ms_ = keep_tm;
+    }
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dst.sin_port = htons(port_);
+    ::sendto(other_, out.data(), out.size(), 0, reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+  }
+
+private:
+  uint16_t port_;
+  int other_{ -1 };
+};
+
+class Robustness : public HwTest
+{
+protected:
+  void startInjecting(const Joints& start)
+  {
+    port_ = nextPort() + 3000;
+    robot_ = std::make_unique<InjectingRobot>(port_, start);
+  }
+  InjectingRobot& robot()
+  {
+    return static_cast<InjectingRobot&>(*robot_);
+  }
+  void restart(const Joints& start)
+  {
+    hw_.reset();
+    if (robot_)
+    {
+      robot_->stop();
+    }
+    startInjecting(start);
+  }
+  static double maxDevJ1(const std::vector<EgmReply>& r, double ref)
+  {
+    double m = 0.0;
+    for (const auto& x : r)
+    {
+      m = std::max(m, std::abs(x.position[0] - ref));
+    }
+    return m;
+  }
+  // Largest joint_1 reference speed [deg/s] over any window of at least
+  // window_ms of replies, as the robot received them.
+  static double maxRate(const std::vector<EgmReply>& r, double window_ms)
+  {
+    double best = 0.0;
+    size_t j = 0;
+    for (size_t i = 1; i < r.size(); ++i)
+    {
+      while (j + 1 < i && std::chrono::duration<double, std::milli>(r[i].stamp - r[j + 1].stamp).count() >= window_ms)
+      {
+        ++j;
+      }
+      const double dt = std::chrono::duration<double>(r[i].stamp - r[j].stamp).count();
+      if (dt * 1000.0 >= window_ms)
+      {
+        best = std::max(best, std::abs(r[i].position[0] - r[j].position[0]) / dt);
+      }
+    }
+    return best;
+  }
+  // read()/write() with the MEASURED period, as ros2_control_node passes it.
+  void measuredLoop(int n, const std::function<void()>& controller)
+  {
+    auto next = std::chrono::steady_clock::now();
+    for (int i = 0; i < n && active_; ++i)
+    {
+      const auto now = std::chrono::steady_clock::now();
+      const rclcpp::Duration period(now - last_cycle_);
+      last_cycle_ = now;
+      hw_->read(clock_.now(), period);
+      controller();
+      if (hw_->write(clock_.now(), period) == return_type::DEACTIVATE)
+      {
+        hw_->on_deactivate(rclcpp_lifecycle::State());
+        active_ = false;
+      }
+      next += cm_period_;
+      std::this_thread::sleep_until(next);
+    }
+  }
+  std::chrono::steady_clock::time_point last_cycle_{ std::chrono::steady_clock::now() };
+};
+}  // namespace
+
+// ------------------------------------------------- sequence numbers
+// A low sequence number while the session runs is a new session at once (as
+// upstream): the hardware deactivates in that cycle and holds what was sent.
+// Here the datagram carries the robot's own position.
+TEST_F(Robustness, LowSequenceNumberIsANewSessionAtOnce)
+{
+  startInjecting(START);
+  robot_->setFollow(true, 100.0);
+  robot_->start();
+  init({ { "egm_max_step_scale", "1.0" }, { "egm_loss_grace_ms", "500" } }, VMAX);
+  ASSERT_TRUE(activate());
+  run(250);
+  robot_->clearReplies();
+  robot().inject(3, START, START);
+  int cycles = 0;
+  for (; cycles < 10 && active_; ++cycles)
+  {
+    cycle();
+    std::this_thread::sleep_for(2ms);
+  }
+  EXPECT_FALSE(active_);
+  RecordProperty("cycles_to_deactivate", std::to_string(cycles));
+  EXPECT_LE(cycles, 3);
+  run(250);
+  EXPECT_LT(maxDevJ1(robot_->replies(), START[0]), 1e-6);
+}
+
+// A single datagram with a higher sequence number than the robot's while
+// the robot pauses (shorter than the grace): the robot's own messages are
+// then stale (lower numbers). Fail safe: no reply jumps (unclaimed: none
+// moves), and the hardware deactivates (lag trip when claimed and moving,
+// else the grace).
+TEST_F(Robustness, HighSequenceNumberDatagramFailsSafe)
+{
+  for (const bool claimed : { false, true })
+  {
+    restart(START);
+    robot_->setFollow(true, 200.0);
+    robot_->start();
+    init({ { "egm_max_step_scale", "1.0" }, { "egm_loss_grace_ms", "500" } }, VMAX);
+    ASSERT_TRUE(activate());
+    if (claimed)
+    {
+      claim(true);
+    }
+    double q = START[0] * DEG;
+    auto controller = [&] {
+      if (claimed)
+      {
+        q += 0.5 * 0.002;
+        command("joint_1", q);
+      }
+    };
+    run(250, controller);
+    robot_->setSending(false);
+    run(10, controller);
+    const double last_sent = robot_->replies().back().position[0];
+    robot_->clearReplies();
+    Joints other = START;
+    other[0] = last_sent + 30.0;
+    robot().inject(5000000u, other, other);
+    run(10, controller);
+    robot_->setSending(true);
+    run(400, controller);
+    const auto r = robot_->replies();
+    ASSERT_GT(r.size(), 20u);
+    const double step = maxStep(r);
+    RecordProperty(std::string("max_step_deg_") + (claimed ? "claimed" : "idle"), std::to_string(step));
+    EXPECT_LE(step, (claimed ? 2.0 * VMAX * 0.004 : 1e-9) / DEG + 1e-6) << (claimed ? "claimed" : "idle");
+    if (!claimed)
+    {
+      EXPECT_LT(maxDevJ1(r, last_sent), 1e-6);
+    }
+    EXPECT_FALSE(active_) << (claimed ? "claimed" : "idle");
+  }
+}
+
+// A real new session from the same robot (sequence number back to 0, the
+// arm moved in between) is still a new session. As on a virtual controller:
+// the old session ends with MCI_STOPPED messages, the new one starts with a
+// few. Hardware inactive (read() answers EGM): the new position is held.
+TEST_F(Robustness, NewSessionIsStillDetected)
+{
+  startInjecting(START);
+  robot_->start();
+  init({ { "egm_loss_grace_ms", "500" } }, VMAX);
+  run(250);
+  robot_->setStates(true, false, true);
+  run(25);
+  robot_->newSession();
+  run(10);
+  const Joints moved{ 5.0, 25.0, -20.0, 10.0, 40.0, -10.0 };
+  robot_->setPosition(moved);  // only the new session's messages report it
+  run(10);
+  robot_->setStates(true, true, true);
+  run(10);
+  robot_->clearReplies();
+  run(200);
+  const auto r = robot_->replies();
+  ASSERT_GT(r.size(), 50u);
+  EXPECT_LT(maxDeviation(r, moved), 1e-6);
+  EXPECT_TRUE(activate()) << "the new session is the running one";
+}
+
+// ------------------------------------------------- stalled controller manager
+// The controller manager stalls (no read()/write()) for 300 ms while the
+// robot keeps sending; afterwards abb_libegm answers the queued messages at
+// the controller rate (~500/s). read()/write() get the measured period.
+// Moving slowly (the lag the stall leaves stays within the lag trip): the
+// catch-up moves the reference no faster than scale x max_velocity, plus
+// what the allowance banks (STEP_BANK_SAMPLES x 4 ms), over any window of
+// >= 40 ms (15 % tolerance for the measurement).
+TEST_F(Robustness, BacklogAfterAStallStaysWithinTheSpeedLimit)
+{
+  for (const char* scale : { "1.0", "1.5" })
+  {
+    restart(START);
+    robot_->setFollow(true);
+    robot_->start();
+    init({ { "egm_max_step_scale", scale }, { "egm_loss_grace_ms", "500" } }, VMAX);
+    ASSERT_TRUE(activate());
+    claim(true);
+    const auto t0 = std::chrono::steady_clock::now();
+    const double q0 = START[0] * DEG;
+    auto controller = [&] {
+      const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      command("joint_1", q0 + 0.1 * VMAX * t);
+    };
+    last_cycle_ = std::chrono::steady_clock::now();
+    measuredLoop(250, controller);
+    robot_->clearReplies();
+    std::this_thread::sleep_for(300ms);
+    measuredLoop(400, controller);
+    ASSERT_TRUE(active_);
+    const double limit = std::stod(scale) * VMAX / DEG;
+    const double rate = maxRate(robot_->replies(), 40.0);
+    RecordProperty(std::string("rate_x_limit_") + scale, std::to_string(rate / limit));
+    EXPECT_LE(rate, 1.15 * limit * (40.0 + 6 * 4.0) / 40.0) << "scale " << scale;
+  }
+}
+
+// Moving fast, the same stall leaves a lag beyond the lag trip: the hardware
+// deactivates instead of catching up. If the controller brakes after the
+// stall instead (a watchdog's braking goal where the arm was when the stall
+// began), nothing lags and it may stay active. Either way the robot never
+// moves faster than the limit, and not on by itself.
+TEST_F(Robustness, FastMotionStallDeactivatesInsteadOfCatchingUp)
+{
+  for (const bool braking_after : { false, true })
+  {
+    restart(START);
+    robot_->setFollow(true);
+    robot_->start();
+    init({ { "egm_max_step_scale", "1.0" }, { "egm_loss_grace_ms", "500" } }, VMAX);
+    ASSERT_TRUE(activate());
+    claim(true);
+    const auto t0 = std::chrono::steady_clock::now();
+    const double q0 = START[0] * DEG;
+    bool braking = false;
+    const double brake_at = q0 + 0.6 * VMAX * 0.5;
+    auto controller = [&] {
+      const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      command("joint_1", braking ? brake_at : q0 + 0.6 * VMAX * t);
+    };
+    last_cycle_ = std::chrono::steady_clock::now();
+    measuredLoop(250, controller);
+    robot_->clearReplies();
+    std::this_thread::sleep_for(300ms);
+    braking = braking_after;
+    const double at_stall = robot_->position()[0];
+    measuredLoop(400, controller);
+    if (!braking_after)
+    {
+      EXPECT_FALSE(active_);
+    }
+    run(100, controller);
+    const double rate = maxRate(robot_->replies(), 40.0);
+    RecordProperty(std::string("rate_x_limit_") + (braking_after ? "braking" : "moving"),
+                   std::to_string(rate / (VMAX / DEG)));
+    EXPECT_LE(rate, 1.15 * VMAX / DEG);
+    RecordProperty(std::string("travel_after_stall_deg_") + (braking_after ? "braking" : "moving"),
+                   std::to_string(robot_->position()[0] - at_stall));
+    EXPECT_LT(std::abs(robot_->position()[0] - at_stall), 6.0);
+  }
+}
+
+// The lag trip: a command faster than the step limit lets through (here
+// 1.5 x max_velocity at scale 1.0) makes the position sent fall behind;
+// beyond the lag trip the hardware deactivates, so nothing runs on after
+// the controller stops.
+TEST_F(Robustness, LagBeyondTheTripDeactivatesNoRunOn)
+{
+  startInjecting(START);
+  robot_->setFollow(true);
+  robot_->start();
+  init({ { "egm_max_step_scale", "1.0" }, { "egm_loss_grace_ms", "500" } }, VMAX);
+  ASSERT_TRUE(activate());
+  claim(true);
+  double q = START[0] * DEG;
+  auto controller = [&] {
+    q += 1.5 * VMAX * 0.002;
+    command("joint_1", q);
+  };
+  run(500, controller);
+  EXPECT_FALSE(active_);
+  const double at_trip = robot_->position()[0];
+  RecordProperty("lag_at_trip_deg", std::to_string(q / DEG - robot_->replies().back().position[0]));
+  run(250);
+  RecordProperty("travel_after_trip_deg", std::to_string(robot_->position()[0] - at_trip));
+  EXPECT_LT(std::abs(robot_->position()[0] - at_trip), 1.0);
+}

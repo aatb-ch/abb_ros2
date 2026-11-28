@@ -163,7 +163,9 @@ private:
   // and using at most STEP_REPLY_SAMPLES of them in one reply.
   static constexpr double STEP_BANK_SAMPLES = 6.0;   // ~24 ms, one burst cycle of a virtual controller
   static constexpr double STEP_REPLY_SAMPLES = 2.0;
-  void enforcePacketStep();
+  static constexpr double LAG_TRIP_DEG = 5.0;   // lag trip, rotational joints
+  static constexpr double LAG_TRIP_M = 0.05;    // lag trip, linear joints
+  std::string enforcePacketStep();
   void resetStepBudget(std::chrono::steady_clock::time_point now);
   double max_step_scale_{ 0.0 };
   std::vector<double> step_budget_;   // per joint [rad or m]

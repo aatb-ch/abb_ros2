@@ -31,9 +31,10 @@ constexpr double REPLY_SAMPLES = 2.0;                         // STEP_REPLY_SAMP
 class PacketStep : public HwTest
 {
 protected:
-  // An open-loop controller moves joint_1 at 1.5 rad/s; the link drops for
-  // 60 ms in the middle (shorter than the 300 ms grace). Returns the largest
-  // step between consecutive replies [deg].
+  // An open-loop controller moves joint_1 at 1 rad/s; the link drops for
+  // 60 ms in the middle (shorter than the 300 ms grace, and the lag it
+  // leaves stays within the lag trip). Returns the largest step between
+  // consecutive replies [deg].
   double gapStep(const std::map<std::string, std::string>& params)
   {
     startRobot(START);
@@ -46,7 +47,7 @@ protected:
     claim(true);
     double q = START[0] * DEG;
     auto controller = [&] {
-      q += 1.5 * 0.002;
+      q += 1.0 * 0.002;
       command("joint_1", q);
     };
     run(100, controller);
@@ -64,7 +65,7 @@ TEST_F(PacketStep, OffByDefaultTheGapCatchUpGoesOutInOnePacket)
 {
   const double step = gapStep({});
   RecordProperty("max_step_deg", std::to_string(step));
-  EXPECT_GT(step, 3.0);  // ~1.5 rad/s x 64 ms, documents the default (off)
+  EXPECT_GT(step, 3.0);  // ~1 rad/s x 64 ms, documents the default (off)
 }
 
 TEST_F(PacketStep, EnabledNoReplyStepsMoreThanTheLimit)
@@ -129,8 +130,8 @@ TEST_F(PacketStep, EnabledMotionStartingDuringAGapStaysWithinTheLimit)
   EXPECT_LE(step, limit + 1e-6);
 }
 
-// A reversal during a 400 ms gap: saturated towards one side before and in
-// the first half of the gap, towards the other from mid-gap.
+// A reversal during a 40 ms gap: moving at 0.75 x max velocity one way
+// before and in the first half of the gap, the other way from mid-gap.
 TEST_F(PacketStep, EnabledReversalDuringAGapStaysWithinTheLimit)
 {
   startRobot(START);
@@ -139,14 +140,18 @@ TEST_F(PacketStep, EnabledReversalDuringAGapStaysWithinTheLimit)
   init({ { "egm_max_step_scale", "1.0" }, { "egm_loss_grace_ms", "500" } }, VMAX);
   ASSERT_TRUE(activate());
   claim(true);
-  double target = (START[0] - 40.0) * DEG;  // far away: saturates the limits
-  auto controller = [&] { command("joint_1", target); };
+  double q = START[0] * DEG;
+  double v = -1.5;
+  auto controller = [&] {
+    q += v * 0.002;
+    command("joint_1", q);
+  };
   run(100, controller);
   robot_->clearReplies();
   robot_->setSending(false);
-  run(100, controller);  // first 200 ms of the gap
-  target = (START[0] + 40.0) * DEG;  // far the other way from mid-gap
-  run(100, controller);
+  run(10, controller);  // first 20 ms of the gap
+  v = 1.5;              // the other way from mid-gap
+  run(10, controller);
   robot_->setSending(true);
   run(100, controller);
   ASSERT_TRUE(active_);

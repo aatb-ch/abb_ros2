@@ -853,7 +853,7 @@ void ABBSystemHardware::resetStepBudget(std::chrono::steady_clock::time_point no
   last_reply_ = now;
 }
 
-void ABBSystemHardware::enforcePacketStep()
+std::string ABBSystemHardware::enforcePacketStep()
 {
   // Limit the step per EGM reply relative to the reply actually SENT before
   // (not to the last position written: during an inbound gap the controller
@@ -876,10 +876,15 @@ void ABBSystemHardware::enforcePacketStep()
   // A gap shorter than the loss grace is caught up at this rate; a longer
   // gap ends the session (see superviseSession()). The soft limits'
   // per-cycle step bound stays as it is.
+  // Lag trip: returns the first joint whose position sent would lag the
+  // command by more than LAG_TRIP_DEG (LAG_TRIP_M on a linear axis), else "".
+  // A reference behind the command keeps moving after the controller
+  // stopped; write() deactivates instead, which holds what was sent.
+  std::string lagging;
   if (max_step_scale_ <= 0.0 || last_sent_.size() != command_limits_.size() ||
       step_budget_.size() != command_limits_.size())
   {
-    return;
+    return lagging;
   }
   size_t k = 0;
   bool clamped = false;
@@ -896,6 +901,11 @@ void ABBSystemHardware::enforcePacketStep()
           const double step =
               std::min(step_budget_[k], STEP_REPLY_SAMPLES * max_step_scale_ * lim.max_velocity * sample_time_s_);
           const double pos = std::clamp(joint.command.position, last_sent_[k] - step, last_sent_[k] + step);
+          const double trip = joint.rotational ? LAG_TRIP_DEG * abb::robot::Constants::DEG_TO_RAD : LAG_TRIP_M;
+          if (lagging.empty() && !(std::abs(joint.command.position - pos) <= trip))
+          {
+            lagging = lim.name;
+          }
           if (pos != joint.command.position)
           {
             clamped = true;
@@ -917,6 +927,7 @@ void ABBSystemHardware::enforcePacketStep()
                    what.c_str());
     }
   }
+  return lagging;
 }
 
 void ABBSystemHardware::trackSession()
@@ -1173,7 +1184,16 @@ return_type ABBSystemHardware::write(const rclcpp::Time& /*time*/, const rclcpp:
   applyHold();
   shapeVelocity();
   enforceCommandLimits(period.seconds());
-  enforcePacketStep();
+  const std::string lagging = enforcePacketStep();
+  if (!lagging.empty())
+  {
+    egm_lost_ = true;
+    egm_lost_reason_ = "the position sent for " + lagging + " lags its command by more than " +
+                       std::to_string(static_cast<int>(LAG_TRIP_DEG)) + " deg";
+    RCLCPP_ERROR(LOGGER, "%s - deactivating the hardware and its controllers (activate it again to go on)",
+                 egm_lost_reason_.c_str());
+    return return_type::DEACTIVATE;
+  }
   egm_manager_->write(motion_data_);
   notePending();
   return return_type::OK;
