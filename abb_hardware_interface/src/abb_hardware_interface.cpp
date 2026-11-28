@@ -750,11 +750,25 @@ void ABBSystemHardware::holdLastCommand()
 
 void ABBSystemHardware::notePending()
 {
-  pending_.clear();
+  // After each write to the managers: only what they forwarded to abb_libegm
+  // (channel active) can go out with the next reply. A write dropped during
+  // an inbound gap never reaches the robot, so it is no base for the step
+  // limit: the robot still has the last one forwarded.
+  if (pending_.size() != joint_names_.size())
+  {
+    pending_ = last_sent_;
+  }
+  size_t k = 0;
   for (const auto& group : motion_data_.groups)
     for (const auto& unit : group.units)
       for (const auto& joint : unit.joints)
-        pending_.push_back(joint.command.position);
+      {
+        if (k < pending_.size() && group.egm_channel_data.is_active)
+        {
+          pending_[k] = joint.command.position;
+        }
+        ++k;
+      }
 }
 
 void ABBSystemHardware::applyHold()
@@ -801,8 +815,8 @@ void ABBSystemHardware::answerEgmWithHold(double period_s)
   }
   enforceCommandLimits(period_s);
   enforcePacketStep();
-  notePending();
   egm_manager_->write(motion_data_);
+  notePending();
 }
 
 void ABBSystemHardware::shapeVelocity()
@@ -859,7 +873,6 @@ void ABBSystemHardware::enforcePacketStep()
             joint.command.position = pos;
           }
         }
-        pending_[k] = joint.command.position;
         ++k;
       }
     }
@@ -915,8 +928,8 @@ void ABBSystemHardware::drainEgm()
   {
     latchHold(nullptr);
     applyHold();
-    notePending();
     egm_manager_->write(motion_data_);
+    notePending();
     const auto t0 = std::chrono::steady_clock::now();
     const bool got = egm_manager_->waitForMessage(20);
     const auto waited = std::chrono::steady_clock::now() - t0;
@@ -1120,8 +1133,8 @@ return_type ABBSystemHardware::write(const rclcpp::Time& /*time*/, const rclcpp:
   shapeVelocity();
   enforceCommandLimits(period.seconds());
   enforcePacketStep();
-  notePending();
   egm_manager_->write(motion_data_);
+  notePending();
   return return_type::OK;
 }
 

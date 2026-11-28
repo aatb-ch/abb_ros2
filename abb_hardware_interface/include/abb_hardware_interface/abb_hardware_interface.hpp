@@ -146,10 +146,12 @@ private:
   bool have_states_{ false };
   bool session_running_{ false };
 
-  // What the robot actually got: the robot sends its next message only after
-  // our reply to the previous one, so when a new sequence number arrives,
-  // the last position written (pending_) went out (last_sent_). During an
-  // inbound gap a controller keeps writing, but none of it is sent.
+  // What the robot actually got. pending_ is the last position the managers
+  // forwarded to abb_libegm: they drop writes while a channel is inactive (5
+  // reads without a new message, e.g. during an inbound gap), and abb_libegm
+  // replies with the last output it got. The robot sends its next message
+  // only after our reply to the previous one, so when a new sequence number
+  // arrives, pending_ went out (last_sent_).
   void notePending();
   std::vector<double> last_sent_;
   std::vector<double> pending_;

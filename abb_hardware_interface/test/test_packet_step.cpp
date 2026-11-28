@@ -90,3 +90,66 @@ TEST_F(PacketStep, EnabledSteadyMotionIsUnaffected)
   ASSERT_FALSE(r.empty());
   EXPECT_NEAR(r.back().position[0], q / DEG, 1.5 * 0.006 / DEG);
 }
+
+// The limit is relative to what the robot GOT. During a gap the managers drop
+// the writes after 5 reads without a new message; those writes must not
+// count as sent. Controller at rest, a 60 ms gap: still for its first 20 ms,
+// then moving at 0.75 x max velocity, on after the gap.
+TEST_F(PacketStep, EnabledMotionStartingDuringAGapStaysWithinTheLimit)
+{
+  startRobot(START);
+  robot_->setFollow(true);
+  robot_->start();
+  init({ { "egm_max_step_scale", "1.0" }, { "egm_loss_grace_ms", "300" } }, VMAX);
+  ASSERT_TRUE(activate());
+  claim(true);
+  double q = START[0] * DEG;
+  bool moving = false;
+  auto controller = [&] {
+    if (moving)
+    {
+      q += 1.5 * 0.002;
+    }
+    command("joint_1", q);
+  };
+  run(100, controller);
+  robot_->clearReplies();
+  robot_->setSending(false);
+  run(10, controller);  // first 20 ms of the gap: at rest
+  moving = true;
+  run(20, controller);  // next 40 ms: moving
+  robot_->setSending(true);
+  run(100, controller);
+  ASSERT_TRUE(active_);
+  const double limit = 1.0 * VMAX * 0.004 / DEG;
+  const double step = maxStep(robot_->replies());
+  RecordProperty("max_step_x_limit", std::to_string(step / limit));
+  EXPECT_LE(step, limit + 1e-6);
+}
+
+// A reversal during a 400 ms gap: saturated towards one side before and in
+// the first half of the gap, towards the other from mid-gap.
+TEST_F(PacketStep, EnabledReversalDuringAGapStaysWithinTheLimit)
+{
+  startRobot(START);
+  robot_->setFollow(true);
+  robot_->start();
+  init({ { "egm_max_step_scale", "1.0" }, { "egm_loss_grace_ms", "500" } }, VMAX);
+  ASSERT_TRUE(activate());
+  claim(true);
+  double target = (START[0] - 40.0) * DEG;  // far away: saturates the limits
+  auto controller = [&] { command("joint_1", target); };
+  run(100, controller);
+  robot_->clearReplies();
+  robot_->setSending(false);
+  run(100, controller);  // first 200 ms of the gap
+  target = (START[0] + 40.0) * DEG;  // far the other way from mid-gap
+  run(100, controller);
+  robot_->setSending(true);
+  run(100, controller);
+  ASSERT_TRUE(active_);
+  const double limit = 1.0 * VMAX * 0.004 / DEG;
+  const double step = maxStep(robot_->replies());
+  RecordProperty("max_step_x_limit", std::to_string(step / limit));
+  EXPECT_LE(step, limit + 1e-6);
+}
