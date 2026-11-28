@@ -803,6 +803,7 @@ void ABBSystemHardware::applyHold()
         if (k < hold_position_.size() && !claimed_position_[k])
         {
           joint.command.position = hold_position_[k];
+          joint.command.velocity = 0.0;  // also when a controller claims only the velocity
         }
         if (k < claimed_velocity_.size() && !claimed_velocity_[k])
         {

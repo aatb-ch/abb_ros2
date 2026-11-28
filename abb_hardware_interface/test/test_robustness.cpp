@@ -480,3 +480,25 @@ TEST_F(Robustness, StepScaleBelowOneIsRefused)
 #pragma GCC diagnostic pop
   }
 }
+
+// A controller claiming only the velocity: the position is held, so no speed
+// reference goes out.
+TEST_F(Robustness, VelocityOnlyClaimSendsNoSpeedRef)
+{
+  startInjecting(START);
+  robot_->start();
+  init({ { "velocity_command_mode", "scaled" }, { "velocity_feedforward_scale", "0.25" } }, VMAX);
+  ASSERT_TRUE(activate());
+  const std::vector<std::string> names{ "joint_1/velocity" };
+  ASSERT_EQ(hw_->prepare_command_mode_switch(names, {}), return_type::OK);
+  ASSERT_EQ(hw_->perform_command_mode_switch(names, {}), return_type::OK);
+  run(50, [&] { command("joint_1", 1.0, "velocity"); });
+  robot_->clearReplies();
+  run(100, [&] { command("joint_1", 1.0, "velocity"); });
+  const auto r = robot_->replies();
+  ASSERT_FALSE(r.empty());
+  for (const auto& x : r)
+  {
+    ASSERT_EQ(x.speed[0], 0.0);
+  }
+}
