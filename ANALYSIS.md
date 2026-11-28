@@ -231,6 +231,103 @@ bursts up to ~900 ms, 1.6 % loss, EGM inter-arrival bunching up to 213 ms.
 | F2 | rws_client: one RWSManager per role again (shared manager answered services "Server is busy" during polls) | see PR |
 | G | simplification toward ROS 1 / stock: hold sources by event - after a controller release (also partial) or a deactivation the last position forwarded to the robot (the measured position lags the command by 120-160 ms in motion, and latching it stepped the reference back: -4.7 deg in one packet after a gap, a ~115 deg/s reverse ramp on a release), at activation, at a session (re)start and when messages resume after a silence the robot's planned (else measured) position; switch callbacks share only atomics with read()/write(); RAPID UNDEFINED counts as running (libegm `statesOk()`); stock `rws_client` constructors; stock `establishRWSConnection` (5 attempts) in `on_init` | see PR |
 
+| H | red-team fixes: session binding by sequence number and time stamp (datagrams that do not continue the running session are ignored), time-based per-packet step allowance, a controller-manager stall past the grace counts as a silence, plausibility check on the planned position, malformed datagrams never throw out of `read()`, `egm_max_step_scale` in (0, 1) refused, no speedRef on a held position, no latch resets the step base while active or claimed | see PR |
+
+### H: red-team findings and fixes
+
+Fake-EGM red team of G (each test asserts the safe outcome), checked
+against a passive capture of a RobotStudio virtual controller (IRC5 VC,
+RW 6.16): new sessions always start at seqno 0 with 2-50 MCI_STOPPED
+messages, a stop puts at least 140 MCI_STOPPED messages on the wire,
+`header.tm` is the controller's ms clock (+4 ms per message, never reset,
+but the VC pauses its own clock for 1-2 s), planned = feedback at rest
+(<= 1e-5 deg) and leads it by up to ~10 deg in motion, all datagrams come
+from one source address, arrival is bursty (~6 messages every ~24 ms).
+
+- **S1, a datagram not from the running session** (another EGM sender on the
+  port, a replayed or forged datagram) became the hold target and bypassed
+  the step limit (30 deg in one reply). abb_libegm does not expose the
+  sender's address to its users (`UDPServerData` has no endpoint), so the
+  channel is bound to the session's **stream**: a message is new only if its
+  sequence number is higher and its header time stamp moved on by as many
+  robot samples. Anything else is ignored as if it never arrived (states and
+  channel data of the previous read restored; logged, at most once a second).
+  A different stream replaces the bound one (a new session, deactivation,
+  re-latch while inactive) only after 3 consecutive messages while the bound
+  one was silent for 5 robot samples. No latch resets the step limit's base
+  while the hardware is active or a controller claims (a latch waits for the
+  deactivation the same event causes).
+- **S2, the step limit was per reply, not per time.** After a stall or a burst,
+  abb_libegm answers queued messages at the controller rate (~510 replies/s),
+  and the reference moved at 2-3 x max_velocity. The allowance is now a
+  budget per joint, refilled at scale x max_velocity x the time since the
+  previous reply and capped at one robot sample's worth; each sent step uses
+  it up.
+  - **Which clock.** The reply takes effect when the robot receives it, and a
+    real controller's clock is wall time, so the driver's steady clock (the
+    time between the replies it sends) bounds what the robot experiences.
+    `header.tm` cannot: during a drain the messages answered are old (their
+    `tm` advances 4 ms per reply while replies go out every 2 ms), and the VC
+    pauses its own clock. The cap at one sample keeps a long gap from banking
+    allowance (the first reply after a gap moves one sample's worth, as before).
+  - **Cost.** On a link that delivers messages in bursts (the VC: ~6 every
+    ~24 ms), replies inside a burst go out at the controller rate and get
+    less than a sample's worth each: the reference can follow at most about
+    60 % of scale x max_velocity there, so a faster command lags and the
+    lag runs on after the controller stopped. Use `egm_max_step_scale` >= 1.5
+    on such a link, or keep commands below that.
+  - The soft limits' per-cycle bound (max_velocity x the CM period) is
+    unchanged: after one long CM period it allows that period's worth in one
+    write, as in ROS 1 (whose period was the measured wait). With the step
+    limit on, the budget bounds it; with it off (default), one long period
+    passes one period of motion.
+- **S3, a stall longer than the grace was not a silence**: queued messages
+  arrive at once, so the time since the last new message never exceeded the
+  grace, and the motion caught up (62 deg). `read()` now also measures the
+  time since the previous `read()` on the steady clock: longer than the grace
+  is a silence (deactivate; re-latch on resume). During the stall itself
+  nothing runs, and abb_libegm repeats the last output (speedRef included).
+  With the default grace (50 ms) a controller-manager hiccup longer than
+  50 ms now deactivates too (once in about 300 fake-robot test runs on a
+  loaded VM, in a test with the default grace).
+- **S5, planned latched unchecked** (planned 0 with a real arm: 45 deg). Planned
+  is used only within 2 deg of the measured position or of the hold it
+  replaces (planned leads the arm in motion; the measured position would
+  step the reference back); else the measured position is latched, and the
+  log says which.
+- **S6, a malformed datagram** (an external joint on a 6-axis robot) threw out
+  of `read()`; ros2_control then stopped calling the hardware and abb_libegm
+  repeated the last output with its speedRef. `read()` catches it, counts it
+  and treats it as no new message (towards a silence).
+- **S8.** `egm_max_step_scale` in (0, 1) (or negative) refuses to configure: below
+  1 the sent position lags a command within max_velocity and runs on after
+  the controller stopped (29 deg over 1 s at 0.25). 0 = off, or >= 1.
+- **S9.** A controller claiming only a joint's velocity got its speedRef sent on
+  a held position (14 deg/s). A held position now always goes out with
+  speedRef 0.
+
+### Known limits (H)
+- **S4, a new session first seen at seqno >= 50** (its first 50 messages lost)
+  reads as stale until it passes the old session's number, and abb_libegm
+  keeps replying with the old hold meanwhile. On the VC every session starts
+  at 0 with MCI_STOPPED messages and the stop tail is visible, so this needs
+  a loss that starts before the stop and lasts past seqno 50. Not changed.
+- **S7, resume blip.** After a gap past the grace, the first reply is
+  abb_libegm's last output (position and speedRef of a write from the gap's
+  first 10 ms), then the re-latched hold (+0.3 deg, then back, in the fake).
+  Not changed; the VC's bursts and clock pauses make it likely there.
+- **Two continuous EGM senders on one port** cannot be told apart without the
+  sender address: if the bound one misses 5 samples while the other
+  continues, the other becomes the session. A single foreign datagram never
+  does. Filtering on the source address needs abb_libegm to expose it.
+- **A new session without a stop report** (sequence number restart while
+  MCI_RUNNING; not seen on the VC) is detected after about 5 samples instead
+  of at its first message; until then the replies are the old session's.
+- **A message answered by a foreign sender's reply**: abb_libegm answers every
+  datagram, so a foreign datagram takes one write; the step base can then be
+  one controller cycle off (as for a message arriving between read() and
+  write()).
+
 ### Owner decisions pending
 - `egm_max_step_scale` (default off): enable it, at 1.0 (max velocity per EGM sample)?
 - `velocity_command_mode` (default `feedforward`): position_only / scaled, after a tuning matrix on the robot (no oscillation on step trajectories).
