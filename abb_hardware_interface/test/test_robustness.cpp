@@ -247,7 +247,7 @@ TEST_F(Robustness, HighSequenceNumberDatagramFailsSafe)
     ASSERT_GT(r.size(), 20u);
     const double step = maxStep(r);
     RecordProperty(std::string("max_step_deg_") + (claimed ? "claimed" : "idle"), std::to_string(step));
-    EXPECT_LE(step, (claimed ? 2.0 * VMAX * 0.004 : 1e-9) / DEG + 1e-6) << (claimed ? "claimed" : "idle");
+    EXPECT_LE(step, (claimed ? VMAX * 0.004 : 1e-9) / DEG + 1e-6) << (claimed ? "claimed" : "idle");
     if (!claimed)
     {
       EXPECT_LT(maxDevJ1(r, last_sent), 1e-6);
@@ -287,11 +287,12 @@ TEST_F(Robustness, NewSessionIsStillDetected)
 // The controller manager stalls (no read()/write()) for 300 ms while the
 // robot keeps sending; afterwards abb_libegm answers the queued messages at
 // the controller rate (~500/s). read()/write() get the measured period.
-// Moving slowly (the lag the stall leaves stays within the lag trip): the
-// catch-up moves the reference no faster than scale x max_velocity, plus
-// what the allowance banks (STEP_BANK_SAMPLES x 4 ms), over any window of
-// >= 40 ms (15 % tolerance for the measurement).
-TEST_F(Robustness, BacklogAfterAStallStaysWithinTheSpeedLimit)
+// Moving slowly (the lag the stall leaves stays below the lag trip): no reply
+// steps more than the step limit, and the reference catches up. (The
+// replies come twice as fast as the robot's own rate, so the catch-up moves
+// faster than scale x max_velocity in wall time, for at most the lag trip's
+// worth: a known limit.)
+TEST_F(Robustness, BacklogAfterAStallStaysWithinTheStepLimit)
 {
   for (const char* scale : { "1.0", "1.5" })
   {
@@ -303,9 +304,11 @@ TEST_F(Robustness, BacklogAfterAStallStaysWithinTheSpeedLimit)
     claim(true);
     const auto t0 = std::chrono::steady_clock::now();
     const double q0 = START[0] * DEG;
+    double q = q0;
     auto controller = [&] {
       const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-      command("joint_1", q0 + 0.1 * VMAX * t);
+      q = q0 + 0.1 * VMAX * t;
+      command("joint_1", q);
     };
     last_cycle_ = std::chrono::steady_clock::now();
     measuredLoop(250, controller);
@@ -313,10 +316,11 @@ TEST_F(Robustness, BacklogAfterAStallStaysWithinTheSpeedLimit)
     std::this_thread::sleep_for(300ms);
     measuredLoop(400, controller);
     ASSERT_TRUE(active_);
-    const double limit = std::stod(scale) * VMAX / DEG;
-    const double rate = maxRate(robot_->replies(), 40.0);
-    RecordProperty(std::string("rate_x_limit_") + scale, std::to_string(rate / limit));
-    EXPECT_LE(rate, 1.15 * limit * (40.0 + 6 * 4.0) / 40.0) << "scale " << scale;
+    const double limit = std::stod(scale) * VMAX * 0.004 / DEG;
+    const double step = maxStep(robot_->replies());
+    RecordProperty(std::string("max_step_x_limit_") + scale, std::to_string(step / limit));
+    EXPECT_LE(step, limit + 1e-6) << "scale " << scale;
+    EXPECT_NEAR(robot_->replies().back().position[0], q / DEG, 1.0) << "scale " << scale;
   }
 }
 
@@ -393,9 +397,9 @@ TEST_F(Robustness, LagBeyondTheTripDeactivatesNoRunOn)
   run(250, controller, false);
   EXPECT_FALSE(active_);
   RecordProperty("travel_after_stop_deg", std::to_string(robot_->position()[0] - at_stop));
-  // At most what was already forwarded: one reply's allowance (2 samples)
-  // plus one controller cycle (a message arriving between read() and write()).
-  EXPECT_LE(std::abs(robot_->position()[0] - at_stop), (2.0 * VMAX * 0.004 + VMAX * 0.002) / DEG + 1e-6)
+  // At most what was already forwarded: one reply's step plus one controller
+  // cycle (a message arriving between read() and write()).
+  EXPECT_LE(std::abs(robot_->position()[0] - at_stop), (VMAX * 0.004 + VMAX * 0.002) / DEG + 1e-6)
       << "the reference ran on after the controller stopped";
 }
 

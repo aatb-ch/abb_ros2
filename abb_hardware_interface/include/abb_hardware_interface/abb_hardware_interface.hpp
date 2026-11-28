@@ -160,19 +160,12 @@ private:
   std::vector<double> pending_;
 
   // Per-sent-packet step limit (egm_max_step_scale > 0; off by default): the
-  // position sent may move from the position SENT with the previous EGM
-  // reply by at most scale x max_velocity x the time between the replies
-  // (step_budget_), banking at most STEP_BANK_SAMPLES robot samples' worth
-  // and using at most STEP_REPLY_SAMPLES of them in one reply.
-  static constexpr double STEP_BANK_SAMPLES = 6.0;   // ~24 ms, one burst cycle of a virtual controller
-  static constexpr double STEP_REPLY_SAMPLES = 2.0;
+  // position sent may differ from the position SENT with the previous EGM
+  // reply by at most scale x max_velocity x the robot's sample time.
   static constexpr double LAG_TRIP_DEG = 5.0;   // lag trip, rotational joints
   static constexpr double LAG_TRIP_M = 0.05;    // lag trip, linear joints
   std::string enforcePacketStep();
-  void resetStepBudget(std::chrono::steady_clock::time_point now);
   double max_step_scale_{ 0.0 };
-  std::vector<double> step_budget_;   // per joint [rad or m]
-  std::chrono::steady_clock::time_point last_reply_{};
   bool new_message_{ false };       // a new sequence number in this read()
   double sample_time_s_{ 0.004 };   // from the robot's header time stamps (4 ms until known)
   bool sample_time_known_{ false };
