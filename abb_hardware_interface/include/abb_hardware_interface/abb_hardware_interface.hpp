@@ -92,6 +92,13 @@ private:
   // Robot-reported states (EGM running, RAPID running, motors on) are
   // checked on every new message and fail at once; only silence (no new
   // sequence number) gets egm_loss_grace_.
+  //
+  // Each channel is bound to the running session: its stream of increasing
+  // sequence numbers. A message that does not continue it (another EGM
+  // sender on the port, a replayed or forged datagram, a stale one) is
+  // ignored as if it never arrived; a new stream replaces the bound one only
+  // once it continued for a few messages while the bound one was silent (a
+  // real session restart). abb_libegm does not expose the sender's address.
   bool robotReportsRunning(std::string& why) const;
   void superviseSession(std::chrono::steady_clock::time_point now);
   struct ChannelSupervision
@@ -101,10 +108,26 @@ private:
     uint32_t stamp_ms{ 0 };
     std::chrono::steady_clock::time_point last_new{};
     bool silent{ false };
+    // a stream that does not continue the bound one (a possible new session)
+    int other_count{ 0 };
+    uint32_t other_seqno{ 0 };
+    uint32_t other_stamp_ms{ 0 };
+    std::chrono::steady_clock::time_point last_ignored_log{};
   };
   std::vector<ChannelSupervision> channels_;
   bool restarted_{ false };   // a sequence number restart was seen in this read()
   bool resumed_{ false };     // messages resumed after a silence (> egm_loss_grace_) in this read()
+  // read() runs at the controller rate; a longer pause than the grace (the
+  // controller manager stalled) counts as a silence, though messages queued.
+  std::chrono::steady_clock::time_point last_read_{};
+  // What the previous read() left, to ignore a message (or a read that threw).
+  void takeSnapshot();
+  void restoreGroup(size_t g);
+  std::vector<abb::robot::EGMChannelData> snapshot_channels_;
+  std::vector<abb::robot::MotionData::JointState> snapshot_states_;
+  bool snapshot_valid_{ false };
+  uint64_t read_errors_{ 0 };
+  std::chrono::steady_clock::time_point last_read_error_log_{};
   std::chrono::steady_clock::time_point last_utilization_log_{};
   bool egm_lost_{ false };
   std::string egm_lost_reason_;
@@ -152,6 +175,7 @@ private:
   bool have_states_{ false };
   bool session_running_{ false };
   bool relatch_{ false };   // a session restart / resume not yet latched from the robot
+  bool last_implausible_log_{ false };
 
   // Shared with the non-realtime switch thread (prepare/perform_command_mode_switch),
   // nothing else is: the claimed command interfaces (bit k = joint k) and
@@ -179,10 +203,14 @@ private:
   std::vector<double> pending_;
 
   // Per-sent-packet step limit (egm_max_step_scale > 0; off by default): the
-  // position sent may differ from the position SENT with the previous EGM
-  // reply by at most scale x max_velocity x the robot's sample time.
+  // position sent may move from the position SENT with the previous EGM
+  // reply by at most scale x max_velocity x the time between the replies,
+  // and by at most one robot sample's worth in one reply (step_budget_).
   void enforcePacketStep();
+  void resetStepBudget(std::chrono::steady_clock::time_point now);
   double max_step_scale_{ 0.0 };
+  std::vector<double> step_budget_;   // per joint [rad or m]
+  std::chrono::steady_clock::time_point last_reply_{};
   bool new_message_{ false };       // a new sequence number in this read()
   double sample_time_s_{ 0.004 };   // from the robot's header time stamps (4 ms until known)
   bool sample_time_known_{ false };
