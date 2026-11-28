@@ -263,7 +263,7 @@ real or virtual controller are kept, each a small change to the above:
   needed on the production link and was dropped.
 - **Lag trip at 10 deg.** Wide enough never to trip in normal use: a
   command at max_velocity never trips on the steady link (lag below 1 deg),
-  nor on the VC-like bursty link at scale 1.5 (below 2 deg). A 200 ms gap at
+  nor on the VC-like bursty link at scale 1.5 (at most 3.9 deg in 6 runs at 150-175 deg/s). A 200 ms gap at
   0.75 x max_velocity (~17 deg) or a 300 ms stall at speed trips. To be
   tuned from the command-vs-sent gap measured on the robot. It acts only
   with the step limit on; a command faster than max_velocity is ramped by
