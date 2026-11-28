@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Idle hold: with no controller claiming the command interfaces the robot is
-// sent one target, latched once from its own reference; never a stale
+// sent one target, latched once from its measured position; never a stale
 // command, never a re-sampled (drifting) one, never a queued old state.
 
 #include "hw_test_fixture.hpp"
@@ -39,9 +39,11 @@ void expectConstantHold(const std::vector<EgmReply>& r)
 }
 }
 
-// Idle: the target is the robot's reference (not the sagging, noisy
-// measurement) and stays bit-identical - no creep, however long.
-TEST_F(HwTest, IdleHoldIsTheReferenceAndBitIdentical)
+// Idle: the target is latched once from the measured position (here with a
+// servo sag and encoder noise) and stays bit-identical - no creep, however
+// long. The arm then rests on its measured position of the activation: at
+// most the sag plus the noise from where it was.
+TEST_F(HwTest, IdleHoldIsLatchedOnceAndBitIdentical)
 {
   startRobot(START);
   robot_->setSag(SAG);
@@ -61,7 +63,7 @@ TEST_F(HwTest, IdleHoldIsTheReferenceAndBitIdentical)
       ASSERT_EQ(x.speed[i], 0.0);
     }
   }
-  EXPECT_LT(maxDeviation(r, START), 1e-6) << "hold is not the robot's reference";
+  EXPECT_LE(maxDeviation(r, START), 0.4 + 0.05 + 1e-6) << "hold is not the measured position";
 }
 
 // A controller moves the arm, then releases the interfaces mid-motion: the

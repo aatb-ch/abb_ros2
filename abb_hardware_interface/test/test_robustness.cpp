@@ -576,3 +576,29 @@ TEST_F(Robustness, LagTripThresholdIsAParameter)
   EXPECT_EQ(hw.on_init(makeInfo(port_ + 500, { { "egm_max_lag_deg", "0" } }, VMAX)), CallbackReturn::ERROR);
 #pragma GCC diagnostic pop
 }
+
+// Activation latches the measured position: with the robot's planned joints
+// all zero (or wrong), and in a normal activation at rest, the first and
+// every reply equal where the arm is: a 0 deg step.
+TEST_F(Robustness, ActivationLatchesTheMeasuredPosition)
+{
+  for (const bool planned_zero : { true, false })
+  {
+    restart(START);
+    if (planned_zero)
+    {
+      robot().setPlannedAndMeasured(Joints{}, START);
+    }
+    robot_->start();
+    init();
+    ASSERT_TRUE(activate());
+    robot_->clearReplies();
+    run(100);
+    const auto r = robot_->replies();
+    ASSERT_FALSE(r.empty());
+    RecordProperty(std::string("max_dev_deg_") + (planned_zero ? "planned_zero" : "at_rest"),
+                   std::to_string(maxDeviation(r, START)));
+    EXPECT_LT(maxDeviation(r, START), 1e-6) << (planned_zero ? "planned all zero" : "at rest");
+    EXPECT_EQ(maxStep(r), 0.0);
+  }
+}

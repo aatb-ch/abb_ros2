@@ -130,8 +130,8 @@ private:
   // Idle hold: while no controller claims a joint's position command
   // interface, the robot gets a constant target with velocity 0 - the last
   // command (after a controller release / deactivation), re-latched ONCE
-  // from the robot's own reference at activation and at every EGM session
-  // (re)start. Never re-sampled while the robot servos on it. While the
+  // from the robot's measured position at activation and at every EGM
+  // session (re)start. Never re-sampled while the robot servos on it. While the
   // hardware is inactive, read() answers EGM with it.
   void latchHold(const char* why);
   void holdLastCommand();

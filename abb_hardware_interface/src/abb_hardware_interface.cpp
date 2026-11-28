@@ -592,8 +592,8 @@ CallbackReturn ABBSystemHardware::on_activate(const rclcpp_lifecycle::State& /* 
   // message and not from one that is hundreds of ms old.
   drainEgm();
 
-  // No controller claims anything yet: hold the robot's own reference,
-  // latched once. A controller activated afterwards starts from it.
+  // No controller claims anything yet: hold where the robot is, latched
+  // once. A controller activated afterwards starts from it.
   std::fill(claimed_position_.begin(), claimed_position_.end(), false);
   std::fill(claimed_velocity_.begin(), claimed_velocity_.end(), false);
   latchHold("activation");
@@ -716,57 +716,24 @@ bool ABBSystemHardware::anyPositionClaimed() const
 
 void ABBSystemHardware::latchHold(const char* why)
 {
-  // The hold target is the robot's OWN reference (EGM "planned" joints) when
-  // the robot reports it, else the measured position - taken once. Unlike the
-  // ROS 1 driver (command = measured position on every read), it is never
-  // re-sampled while idle: a reference that follows the measurement each
-  // cycle follows encoder noise and servo error, and the arm can creep or sag.
-  // The planned position also has no servo lag, so latching it during motion
-  // does not step the reference backwards.
+  // The hold target is the robot's measured position, taken once: at
+  // activation and at an EGM session (re)start the arm is at rest, so the
+  // measurement is the ground truth (the planned position was never needed
+  // and can be missing or zero). Unlike the ROS 1 driver (command = measured
+  // position on every read), it is never re-sampled while idle: a reference
+  // that follows the measurement each cycle follows encoder noise and servo
+  // error, and the arm can creep or sag.
   hold_position_.clear();
-  bool all_planned = true;
   for (const auto& group : motion_data_.groups)
-  {
-    const auto& planned = group.egm_channel_data.input.planned();
-    const auto& robot = planned.robot().joints().position();
-    const auto& external = planned.external().joints().position();
-    int ri = 0;
-    int ei = 0;
     for (const auto& unit : group.units)
-    {
-      const bool is_robot = unit.active && unit.type == abb::robot::MechanicalUnit_Type_TCP_ROBOT;
-      const bool is_external = unit.active && (unit.type == abb::robot::MechanicalUnit_Type_ROBOT ||
-                                               unit.type == abb::robot::MechanicalUnit_Type_SINGLE);
       for (const auto& joint : unit.joints)
-      {
-        const double f = joint.rotational ? abb::robot::Constants::DEG_TO_RAD : abb::robot::Constants::MM_TO_M;
-        double p = std::numeric_limits<double>::quiet_NaN();
-        if (is_robot && ri < robot.values_size())
-        {
-          p = robot.values(ri) * f;
-        }
-        else if (is_external && ei < external.values_size())
-        {
-          p = external.values(ei) * f;
-        }
-        ri += is_robot ? 1 : 0;
-        ei += is_external ? 1 : 0;
-        if (!std::isfinite(p))
-        {
-          p = joint.state.position;
-          all_planned = false;
-        }
-        hold_position_.push_back(p);
-      }
-    }
-  }
+        hold_position_.push_back(joint.state.position);
   hold_valid_ = true;
-  last_sent_ = hold_position_;  // the robot's own reference: no step from here
+  last_sent_ = hold_position_;  // where the robot is: no step from here
   pending_ = hold_position_;
   if (why)
   {
-    RCLCPP_INFO(LOGGER, "Idle hold latched (%s) from the robot's %s position", why,
-                all_planned ? "planned (reference)" : "measured");
+    RCLCPP_INFO(LOGGER, "Idle hold latched (%s) from the robot's measured position", why);
   }
 }
 
@@ -844,7 +811,7 @@ void ABBSystemHardware::answerEgmWithHold(double period_s)
     return;
   }
   applyHold();
-  // The target is constant (or the robot's own reference): no step bound
+  // The target is constant (or where the robot is): no step bound
   // from an older command.
   for (size_t k = 0; k < command_limits_.size() && k < hold_position_.size(); ++k)
   {
@@ -1204,7 +1171,7 @@ return_type ABBSystemHardware::read(const rclcpp::Time& /*time*/, const rclcpp::
   // is lost, and ros2_control deactivates this hardware and every
   // controller claiming its command interfaces in that cycle (the ROS 1
   // driver's controller reset + egm_controller_stopper). Activating it
-  // again starts from the robot's reference (see on_activate()).
+  // again starts from where the robot is (see on_activate()).
   return return_type::OK;
 }
 
