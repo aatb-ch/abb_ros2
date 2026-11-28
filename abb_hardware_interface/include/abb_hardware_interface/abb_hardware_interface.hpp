@@ -91,7 +91,7 @@ private:
   // checked on every new message and fail at once; only silence (no new
   // sequence number) gets egm_loss_grace_.
   bool robotReportsRunning(std::string& why) const;
-  void superviseSession(std::chrono::steady_clock::time_point now);
+  void superviseSession(std::chrono::steady_clock::time_point now, bool valid);
   struct ChannelSupervision
   {
     bool seen{ false };
@@ -103,6 +103,8 @@ private:
   std::vector<ChannelSupervision> channels_;
   bool restarted_{ false };   // a sequence number restart was seen in this read()
   std::chrono::steady_clock::time_point last_read_{};   // a longer pause than the grace is a silence
+  uint64_t read_errors_{ 0 };   // messages the managers could not read
+  std::chrono::steady_clock::time_point last_read_error_log_{};
   std::chrono::steady_clock::time_point last_utilization_log_{};
   bool egm_lost_{ false };
   std::string egm_lost_reason_;

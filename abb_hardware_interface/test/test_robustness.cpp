@@ -413,3 +413,45 @@ TEST_F(Robustness, StallLongerThanTheGraceDeactivates)
   RecordProperty("travel_after_stall_deg", std::to_string(robot_->position()[0] - after_stall));
   EXPECT_LT(std::abs(robot_->position()[0] - after_stall), 1.0) << "the motion resumed by itself after the stall";
 }
+
+// A datagram the managers cannot take (an external joint on a 6-axis robot)
+// never throws out of read(); the session goes on, the hold stays put.
+TEST_F(Robustness, MalformedDatagramDoesNotThrow)
+{
+  startInjecting(START);
+  robot_->setFollow(true);
+  robot_->start();
+  init({ { "egm_loss_grace_ms", "500" } }, VMAX);
+  ASSERT_TRUE(activate());
+  claim(true);
+  double q = START[0] * DEG;
+  auto controller = [&] {
+    q += 0.5 * 0.002;
+    command("joint_1", q);
+    command("joint_1", 0.5, "velocity");
+  };
+  run(250, controller);
+  for (int i = 0; i < 20; ++i)
+  {
+    if (i < 5)
+    {
+      Joints bad = START;
+      bad[0] += 30.0;
+      robot().inject(robot().seqno() + 1, bad, bad, 1);
+      std::this_thread::sleep_for(1300us);
+    }
+    EXPECT_NO_THROW(hw_->read(clock_.now(), rclcpp::Duration(cm_period_)));
+    controller();
+    EXPECT_NO_THROW(hw_->write(clock_.now(), rclcpp::Duration(cm_period_)));
+    std::this_thread::sleep_for(2ms);
+  }
+  EXPECT_NEAR(state("joint_1") / DEG, robot_->position()[0], 1.0);
+  claim(false);
+  run(10);
+  robot_->clearReplies();
+  run(100);
+  const auto r = robot_->replies();
+  ASSERT_GT(r.size(), 20u);
+  EXPECT_EQ(maxStep(r), 0.0);
+  EXPECT_EQ(r.back().speed[0], 0.0);
+}

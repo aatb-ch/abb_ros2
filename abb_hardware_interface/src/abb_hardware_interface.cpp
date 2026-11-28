@@ -586,7 +586,7 @@ CallbackReturn ABBSystemHardware::on_activate(const rclcpp_lifecycle::State& /* 
   const auto now = std::chrono::steady_clock::now();
   channels_.assign(motion_data_.groups.size(), ChannelSupervision{});
   last_read_ = {};
-  superviseSession(now);
+  superviseSession(now, true);
   resetStepBudget(now);
   egm_lost_ = false;
   egm_lost_reason_.clear();
@@ -1013,7 +1013,7 @@ bool ABBSystemHardware::robotReportsRunning(std::string& why) const
   return true;
 }
 
-void ABBSystemHardware::superviseSession(std::chrono::steady_clock::time_point now)
+void ABBSystemHardware::superviseSession(std::chrono::steady_clock::time_point now, bool valid)
 {
   // Sequence numbers, per channel. The managers only count reads with an
   // unchanged number (5 reads = 10 ms at 500 Hz, not ~250 ms as in the
@@ -1046,7 +1046,11 @@ void ABBSystemHardware::superviseSession(std::chrono::steady_clock::time_point n
       continue;
     }
     const uint32_t stamp_ms = channel.input.header().time_stamp();
-    if (!sup.seen || seqno > sup.seqno)
+    if (!valid)
+    {
+      // nothing usable was read: no new message (the silence check below runs)
+    }
+    else if (!sup.seen || seqno > sup.seqno)
     {
       if (sup.seen && seqno == sup.seqno + 1 && stamp_ms > sup.stamp_ms && stamp_ms - sup.stamp_ms <= 100)
       {
@@ -1142,11 +1146,32 @@ void ABBSystemHardware::superviseSession(std::chrono::steady_clock::time_point n
 
 return_type ABBSystemHardware::read(const rclcpp::Time& /*time*/, const rclcpp::Duration& period)
 {
-  if (egm_manager_->read(motion_data_))
+  // A message the managers cannot take (e.g. joints the robot description
+  // does not have) throws. Never let it out of read(): ros2_control would
+  // stop calling read()/write() and abb_libegm would repeat the last output,
+  // speed reference included. It counts as no new message (towards a silence
+  // and the deactivation), and nothing is latched from it.
+  bool failed = false;
+  try
   {
-    have_states_ = true;
+    if (egm_manager_->read(motion_data_))
+    {
+      have_states_ = true;
+    }
   }
-  superviseSession(std::chrono::steady_clock::now());
+  catch (const std::exception& e)
+  {
+    failed = true;
+    ++read_errors_;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_read_error_log_ >= std::chrono::seconds(1))
+    {
+      last_read_error_log_ = now;
+      RCLCPP_ERROR(LOGGER, "EGM message ignored, it could not be read (%s); %lu so far", e.what(),
+                   static_cast<unsigned long>(read_errors_));
+    }
+  }
+  superviseSession(std::chrono::steady_clock::now(), !failed);
   if (new_message_ && pending_.size() == last_sent_.size())
   {
     // The robot only sends its next message after it got our reply to the
@@ -1164,7 +1189,10 @@ return_type ABBSystemHardware::read(const rclcpp::Time& /*time*/, const rclcpp::
     last_sent_ = pending_;
     last_reply_ = now;
   }
-  trackSession();
+  if (!failed)
+  {
+    trackSession();
+  }
 
   // ros2_control calls read() but not write() while the hardware is
   // inactive. Answer EGM here then, with the latched target: otherwise
