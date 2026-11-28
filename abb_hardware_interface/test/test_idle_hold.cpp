@@ -13,8 +13,9 @@
 // limitations under the License.
 
 // Idle hold: with no controller claiming the command interfaces the robot is
-// sent one target, latched once from the measured position; never a stale
-// command, never a re-sampled (drifting) one, never a queued old state.
+// sent one target: the last command it got, or latched once from its own
+// reference when a session (re)starts; never a stale command, never a
+// re-sampled (drifting) one, never a queued old state.
 
 #include "hw_test_fixture.hpp"
 
@@ -25,16 +26,6 @@ namespace
 {
 const Joints START{ 10.0, 20.0, -30.0, 40.0, 30.0, -60.0 };  // deg
 const Joints SAG{ 0.0, -0.4, 0.3, 0.0, -0.2, 0.0 };          // measured - reference
-
-Joints plus(const Joints& a, const Joints& b)
-{
-  Joints r;
-  for (int i = 0; i < 6; ++i)
-  {
-    r[i] = a[i] + b[i];
-  }
-  return r;
-}
 
 // Every reply equals the first one, bit for bit, with no speed reference.
 void expectConstantHold(const std::vector<EgmReply>& r)
@@ -51,9 +42,9 @@ void expectConstantHold(const std::vector<EgmReply>& r)
 }
 }  // namespace
 
-// Idle: the target is the measured position, sampled once, and stays
-// bit-identical however noisy the measurement - no creep, no sag follow.
-TEST_F(HwTest, IdleHoldIsLatchedOnceAndBitIdentical)
+// Idle: the target is the robot's reference (not the sagging, noisy
+// measurement), sampled once, and stays bit-identical - no creep, however long.
+TEST_F(HwTest, IdleHoldIsTheReferenceAndBitIdentical)
 {
   startRobot(START);
   robot_->setSag(SAG);
@@ -66,15 +57,15 @@ TEST_F(HwTest, IdleHoldIsLatchedOnceAndBitIdentical)
   const auto r = robot_->replies();
   ASSERT_GT(r.size(), 1000u);
   expectConstantHold(r);
-  EXPECT_LT(maxDeviation(r, plus(START, SAG)), 0.05 + 1e-6) << "hold is not the measured position";
+  EXPECT_LT(maxDeviation(r, START), 1e-6) << "hold is not the robot's reference";
 }
 
 // A controller drives joint_1 faster than the arm follows, then is stopped
 // mid-move (the JTC keeps its last position command, velocity 0): the robot
-// holds where it is when released - once, velocity 0, bit-identical for 2 s
-// of idle - never the controller's last command, which is far ahead. A stray
-// write while unclaimed is ignored.
-TEST_F(HwTest, MidMoveReleaseHoldsWhereTheRobotIs)
+// keeps the last position it was sent - the reference never steps back
+// towards the lagging arm - with no speed reference, bit-identical for 2 s of
+// idle. A stray write while unclaimed is ignored.
+TEST_F(HwTest, MidMoveReleaseKeepsTheLastCommandNeverReverses)
 {
   startRobot(START);
   robot_->setFollow(true, 20.0);  // the arm follows at most 20 deg/s
@@ -89,39 +80,67 @@ TEST_F(HwTest, MidMoveReleaseHoldsWhereTheRobotIs)
     command("joint_1", 0.5, "velocity");
   });
   ASSERT_GT(robot_->replies().back().speed[0], 1.0);
+  const size_t n_before = robot_->replies().size();
   const double at_release = robot_->position()[0];
   ASSERT_GT(q / DEG - at_release, 3.0) << "the command should run ahead of the arm";
   claim(false);  // the JTC's on_deactivate keeps q, sets velocity 0
-  // The target goes back from the last command to the latched position at
-  // no more than max_velocity (the soft limits' step bound), so the arm runs
-  // on a little and returns.
-  double furthest = at_release;
-  for (int k = 0; k < 250; ++k)
+  run(250);
+  const auto all = robot_->replies();
+  double max_reverse = 0.0;
+  for (size_t k = n_before; k < all.size(); ++k)
   {
-    run(1);
-    furthest = std::max(furthest, robot_->position()[0]);
+    max_reverse = std::max(max_reverse, all[k - 1].position[0] - all[k].position[0]);
   }
-  RecordProperty("run_on_deg", std::to_string(furthest - at_release));
-  // Here the command leads the arm by ~8.6 deg; holding the last command
-  // (the previous behaviour) ran on all of it.
-  EXPECT_LT(furthest - at_release, 3.0) << "the arm ran on towards the old command";
+  RecordProperty("max_reverse_deg", std::to_string(max_reverse));
+  RecordProperty("run_on_deg", std::to_string(robot_->position()[0] - at_release));
+  EXPECT_EQ(max_reverse, 0.0) << "the reference stepped back after the release";
   robot_->clearReplies();
   run(1000, [&] { command("joint_1", q + 1.0); });  // 2 s idle; a stray write, unclaimed
   const auto r = robot_->replies();
   ASSERT_GT(r.size(), 400u);
   expectConstantHold(r);
-  // Within the few cycles between the sample and the latch (20 deg/s).
-  EXPECT_NEAR(r.front().position[0], at_release, 0.2);
-  EXPECT_NEAR(robot_->position()[0], at_release, 0.2) << "the arm did not come to rest where it was released";
+  // The controller's last command (written in the cycle before the release).
+  EXPECT_NEAR(r.front().position[0], q / DEG, 1e-6);
+  EXPECT_NEAR(robot_->position()[0], q / DEG, 1e-6) << "the arm did not come to rest at its last command";
 }
 
-// A link gap, then the hardware deactivates on silence while the controller
-// had kept advancing: when the link is back, the robot must hold where it
-// was, never the catch-up that was written but not sent.
-TEST_F(HwTest, DeactivationAfterGapHoldsWhereTheRobotIs)
+// The release of one joint only: that joint keeps its last command, the
+// others stay with the controller.
+TEST_F(HwTest, PartialReleaseKeepsThatJointsLastCommand)
 {
   startRobot(START);
   robot_->setFollow(true);
+  robot_->start();
+  init();
+  ASSERT_TRUE(activate());
+  claim(true);
+  double q1 = START[0] * DEG;
+  double q2 = START[1] * DEG;
+  auto both = [&] {
+    q1 += 0.5 * 0.002;
+    q2 += 0.5 * 0.002;
+    command("joint_1", q1);
+    command("joint_2", q2);
+  };
+  run(250, both);
+  ASSERT_EQ(hw_->perform_command_mode_switch({}, { "joint_1/position", "joint_1/velocity" }), return_type::OK);
+  const double held = q1 / DEG;
+  run(250, both);  // joint_1's writes are ignored now
+  const auto r = robot_->replies();
+  ASSERT_GT(r.size(), 100u);
+  EXPECT_NEAR(r.back().position[0], held, 1e-6) << "the released joint did not keep its last command";
+  EXPECT_NEAR(r.back().position[1], q2 / DEG, 0.5 * 0.006 / DEG) << "the claimed joint stopped following";
+}
+
+// A link gap, then the hardware deactivates on silence while the controller
+// had kept advancing; the arm lags its command (20 deg/s vs 28.6 deg/s).
+// When the link is back the robot must never get the catch-up that was
+// written but not sent, and never a reference behind what it was already
+// sent (the arm's position, ~4 deg behind here, would be).
+TEST_F(HwTest, DeactivationAfterGapHoldsWhatWasSent)
+{
+  startRobot(START);
+  robot_->setFollow(true, 20.0);
   robot_->start();
   init({ { "egm_loss_grace_ms", "100" } });
   ASSERT_TRUE(activate());
@@ -132,7 +151,8 @@ TEST_F(HwTest, DeactivationAfterGapHoldsWhereTheRobotIs)
     command("joint_1", q);
   };
   run(250, controller);
-  const double before_gap = robot_->position()[0];
+  const double before_gap = robot_->replies().back().position[0];
+  ASSERT_GT(before_gap - robot_->position()[0], 3.0) << "the arm should lag its command";
   robot_->setSending(false);
   run(250, controller);  // 0.5 s gap: the controller runs ahead by ~14 deg
   ASSERT_FALSE(active_);
@@ -149,7 +169,15 @@ TEST_F(HwTest, DeactivationAfterGapHoldsWhereTheRobotIs)
   EXPECT_NEAR(r.front().position[0], before_gap, 0.5);
   std::vector<EgmReply> rest(r.begin() + 1, r.end());
   expectConstantHold(rest);
-  EXPECT_NEAR(rest.front().position[0], before_gap, 0.15) << "the robot got a command that was never sent before";
+  double lowest = 1e9;
+  for (const auto& x : r)
+  {
+    lowest = std::min(lowest, x.position[0]);
+  }
+  RecordProperty("backward_step_deg", std::to_string(before_gap - lowest));
+  EXPECT_GE(lowest, before_gap - 1e-6) << "the reference stepped back behind what the robot was already sent";
+  EXPECT_LE(rest.front().position[0], r.front().position[0] + 1e-6)
+      << "the robot got a command that was never sent before";
 }
 
 // A new EGM session (sequence number restart) while a controller claims the

@@ -127,12 +127,19 @@ private:
   std::chrono::steady_clock::time_point last_limit_log_{};
 
   // Idle hold: while no controller claims a joint's position command
-  // interface, the robot gets a constant target with velocity 0 - the
-  // measured position, latched ONCE at activation, at every EGM session
-  // (re)start, at a controller release and at deactivation. Never re-sampled
-  // while the robot servos on it. While the hardware is inactive, read()
-  // answers EGM with it.
+  // interface, the robot gets a constant target with velocity 0, never
+  // re-sampled while the robot servos on it:
+  // * after a controller release or a deactivation (also on EGM silence),
+  //   the last position forwarded to the robot - what abb_libegm sends with
+  //   its next reply anyway. The arm lags its command, so its measured
+  //   position would step the reference backwards;
+  // * at activation and when an EGM session starts or restarts, latched
+  //   ONCE from the robot's own reference (EGM "planned" joints, else the
+  //   measured position): the arm may have been moved in between, and an
+  //   old target would drive it back.
+  // While the hardware is inactive, read() answers EGM with it.
   void latchHold(const char* why);
+  void holdLastForwarded(uint64_t joints, const char* why);
   void applyHold();
   void answerEgmWithHold(double period_s);
   void trackSession();
@@ -143,11 +150,12 @@ private:
   bool active_{ false };
   bool have_states_{ false };
   bool session_running_{ false };
+  bool relatch_{ false };   // a session restart not yet latched from the robot
 
   // Shared with the non-realtime switch thread (prepare/perform_command_mode_switch),
   // nothing else is: the claimed command interfaces (bit k = joint k) and
   // whether a controller may start now (published by read()).
-  void syncClaims();   // realtime: take over the claims, latch on a release
+  void syncClaims();   // realtime: take over the claims, hold on a release
   void publishSession(bool ok, const std::string& why);
   std::atomic<uint64_t> claimed_position_{ 0 };
   std::atomic<uint64_t> claimed_velocity_{ 0 };
@@ -158,13 +166,13 @@ private:
   std::string session_why_;    // under session_why_mutex_
   std::string published_why_;  // realtime copy (lock only on a change)
 
-  // Per-sent-packet step limit only (egm_max_step_scale > 0): what the robot
-  // actually got. pending_ is the last position the managers forwarded to
-  // abb_libegm: they drop writes while a channel is inactive (5 reads without
-  // a new message, e.g. during an inbound gap), and abb_libegm replies with
-  // the last output it got. The robot sends its next message only after our
-  // reply to the previous one, so when a new sequence number arrives,
-  // pending_ went out (last_sent_).
+  // What the robot actually got (the hold source after a release, and the
+  // base of the step limit). pending_ is the last position the managers
+  // forwarded to abb_libegm: they drop writes while a channel is inactive (5
+  // reads without a new message, e.g. during an inbound gap), and abb_libegm
+  // replies with the last output it got. The robot sends its next message
+  // only after our reply to the previous one, so when a new sequence number
+  // arrives, pending_ went out (last_sent_).
   void notePending();
   std::vector<double> last_sent_;
   std::vector<double> pending_;

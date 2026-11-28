@@ -549,6 +549,7 @@ CallbackReturn ABBSystemHardware::on_activate(const rclcpp_lifecycle::State& /* 
   claimed_velocity_ = 0;
   rt_position_claims_ = 0;
   rt_velocity_claims_ = 0;
+  relatch_ = false;
   latchHold("activation");
   applyHold();
 
@@ -585,8 +586,11 @@ CallbackReturn ABBSystemHardware::on_activate(const rclcpp_lifecycle::State& /* 
 CallbackReturn ABBSystemHardware::on_deactivate(const rclcpp_lifecycle::State& /*previous_state*/)
 {
   // ros2_control deactivates the controllers claiming this hardware's
-  // command interfaces along with it: hold where the robot is (latched once,
-  // velocity 0). read() keeps answering EGM with it while inactive.
+  // command interfaces along with it: keep the last position forwarded to
+  // the robot (not one written but never sent, e.g. during a link gap, and
+  // not the lagging measured position), drop the velocity. read() keeps
+  // answering EGM with it while inactive. A session restart seen before
+  // still re-latches from the robot (trackSession()).
   active_ = false;
   claimed_position_ = 0;
   claimed_velocity_ = 0;
@@ -594,7 +598,7 @@ CallbackReturn ABBSystemHardware::on_deactivate(const rclcpp_lifecycle::State& /
   rt_velocity_claims_ = 0;
   if (have_states_)
   {
-    latchHold("deactivation");
+    holdLastForwarded(~uint64_t{ 0 }, "deactivation");
     applyHold();
   }
   publishSession(false, NOT_ACTIVE);
@@ -662,13 +666,15 @@ return_type ABBSystemHardware::perform_command_mode_switch(const std::vector<std
 void ABBSystemHardware::syncClaims()
 {
   // Realtime thread: take over the claims. When a controller released a
-  // joint's position (e.g. stopped mid-move), hold where the robot is, once,
-  // rather than the controller's last command.
+  // joint's position (e.g. stopped mid-move), that joint keeps the last
+  // position forwarded to the robot (the reference never reverses), with no
+  // speed reference; the other joints keep theirs.
   const uint64_t position = claimed_position_;
   const uint64_t velocity = claimed_velocity_;
-  if ((rt_position_claims_ & ~position) != 0 && have_states_)
+  const uint64_t released = rt_position_claims_ & ~position;
+  if (released != 0 && have_states_)
   {
-    latchHold("controller released");
+    holdLastForwarded(released, "controller released");
   }
   rt_position_claims_ = position;
   rt_velocity_claims_ = velocity;
@@ -688,27 +694,78 @@ void ABBSystemHardware::publishSession(bool ok, const std::string& why)
 
 void ABBSystemHardware::latchHold(const char* why)
 {
-  // The hold target is the measured position (as in the stock and ROS 1
-  // drivers), taken ONCE per event: activation, a session (re)start, a
-  // controller release, deactivation. Unlike the ROS 1 driver (command =
-  // measured position on every read) it is never re-sampled while the robot
-  // servos on it: a reference that follows the measurement each cycle follows
-  // encoder noise and servo error, and the arm can creep or sag.
+  // The hold target is the robot's OWN reference (EGM "planned" joints) when
+  // the robot reports it, else the measured position - taken once, at
+  // activation and at an EGM session (re)start, when the arm is at rest.
+  // Unlike the ROS 1 driver (command = measured position on every read), it
+  // is never re-sampled while idle: a reference that follows the measurement
+  // each cycle follows encoder noise and servo error, and the arm can creep
+  // or sag. The planned position also has no servo lag.
   hold_position_.clear();
+  bool all_planned = true;
   for (const auto& group : motion_data_.groups)
-    for (const auto& unit : group.units)
-      for (const auto& joint : unit.joints)
-        hold_position_.push_back(joint.state.position);
-  hold_valid_ = true;
-  if (max_step_scale_ > 0.0)
   {
-    last_sent_ = hold_position_;  // the step limit starts from the hold
-    pending_ = hold_position_;
+    const auto& planned = group.egm_channel_data.input.planned();
+    const auto& robot = planned.robot().joints().position();
+    const auto& external = planned.external().joints().position();
+    int ri = 0;
+    int ei = 0;
+    for (const auto& unit : group.units)
+    {
+      const bool is_robot = unit.active && unit.type == abb::robot::MechanicalUnit_Type_TCP_ROBOT;
+      const bool is_external = unit.active && (unit.type == abb::robot::MechanicalUnit_Type_ROBOT ||
+                                               unit.type == abb::robot::MechanicalUnit_Type_SINGLE);
+      for (const auto& joint : unit.joints)
+      {
+        const double f = joint.rotational ? abb::robot::Constants::DEG_TO_RAD : abb::robot::Constants::MM_TO_M;
+        double p = std::numeric_limits<double>::quiet_NaN();
+        if (is_robot && ri < robot.values_size())
+        {
+          p = robot.values(ri) * f;
+        }
+        else if (is_external && ei < external.values_size())
+        {
+          p = external.values(ei) * f;
+        }
+        ri += is_robot ? 1 : 0;
+        ei += is_external ? 1 : 0;
+        if (!std::isfinite(p))
+        {
+          p = joint.state.position;
+          all_planned = false;
+        }
+        hold_position_.push_back(p);
+      }
+    }
   }
+  hold_valid_ = true;
+  last_sent_ = hold_position_;  // the robot's own reference: no step from here
+  pending_ = hold_position_;
   if (why)
   {
-    RCLCPP_INFO(LOGGER, "Idle hold latched (%s) at the measured position", why);
+    RCLCPP_INFO(LOGGER, "Idle hold latched (%s) from the robot's %s position", why,
+                all_planned ? "planned (reference)" : "measured");
   }
+}
+
+void ABBSystemHardware::holdLastForwarded(uint64_t joints, const char* why)
+{
+  // The given joints keep the last position forwarded to the robot. Without
+  // one (nothing written yet), latch from the robot instead.
+  if (pending_.size() != joint_names_.size() || hold_position_.size() != pending_.size())
+  {
+    latchHold(why);
+    return;
+  }
+  for (size_t k = 0; k < pending_.size(); ++k)
+  {
+    if (joints & (uint64_t{ 1 } << k))
+    {
+      hold_position_[k] = pending_[k];
+    }
+  }
+  hold_valid_ = true;
+  RCLCPP_INFO(LOGGER, "Idle hold (%s): the last position forwarded to the robot", why);
 }
 
 void ABBSystemHardware::applyHold()
@@ -834,13 +891,10 @@ void ABBSystemHardware::notePending()
 {
   // After each write to the managers: only what they forwarded to abb_libegm
   // (channel active) can go out with the next reply. A write dropped during
-  // an inbound gap never reaches the robot, so it is no base for the step
-  // limit: the robot still has the last one forwarded.
-  if (max_step_scale_ <= 0.0)
-  {
-    return;
-  }
-  if (pending_.size() != command_limits_.size())
+  // an inbound gap never reaches the robot, so it is neither a hold target
+  // nor a base for the step limit: the robot still has the last one
+  // forwarded.
+  if (pending_.size() != joint_names_.size())
   {
     pending_ = last_sent_;
   }
@@ -868,7 +922,9 @@ void ABBSystemHardware::trackSession()
   // in the managers) flaps with link jitter and is not a new session.
   std::string why;
   const bool running = !motion_data_.groups.empty() && robotReportsRunning(why);
-  const bool restarted = restarted_;
+  // A restart seen while a controller claims is latched once it released
+  // (the hardware deactivates on it in this cycle).
+  relatch_ = relatch_ || restarted_;
   if (rt_position_claims_ == 0 && have_states_)
   {
     if (!running)
@@ -879,10 +935,11 @@ void ABBSystemHardware::trackSession()
       // session, and that must be where the robot is, not an old target.
       latchHold(nullptr);
     }
-    else if (!session_running_ || restarted)
+    else if (!session_running_ || relatch_)
     {
       latchHold("EGM session (re)started");
     }
+    relatch_ = false;
   }
   session_running_ = running;
 }
@@ -897,6 +954,7 @@ void ABBSystemHardware::drainEgm()
     latchHold(nullptr);
     applyHold();
     egm_manager_->write(motion_data_);
+    notePending();
     const auto t0 = std::chrono::steady_clock::now();
     const bool got = egm_manager_->waitForMessage(20);
     const auto waited = std::chrono::steady_clock::now() - t0;
@@ -1066,7 +1124,7 @@ return_type ABBSystemHardware::read(const rclcpp::Time& /*time*/, const rclcpp::
     have_states_ = true;
   }
   superviseSession(std::chrono::steady_clock::now());
-  if (max_step_scale_ > 0.0 && new_message_ && pending_.size() == last_sent_.size())
+  if (new_message_ && pending_.size() == last_sent_.size())
   {
     // The robot only sends its next message after it got our reply to the
     // previous one: whatever was written last went out with that reply.
