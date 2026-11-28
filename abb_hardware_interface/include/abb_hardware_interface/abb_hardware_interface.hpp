@@ -162,8 +162,8 @@ private:
   // Per-sent-packet step limit (egm_max_step_scale, default 1.5; 0 = off): the
   // position sent may differ from the position SENT with the previous EGM
   // reply by at most scale x max_velocity x the robot's sample time.
-  static constexpr double LAG_TRIP_DEG = 5.0;   // lag trip, rotational joints
-  static constexpr double LAG_TRIP_M = 0.05;    // lag trip, linear joints
+  double max_lag_rad_{ 10.0 * M_PI / 180.0 };   // lag trip, rotational joints (egm_max_lag_deg)
+  double max_lag_m_{ 0.1 };                     // lag trip, linear joints (egm_max_lag_mm)
   std::string enforcePacketStep();
   double max_step_scale_{ 1.5 };
   bool new_message_{ false };       // a new sequence number in this read()

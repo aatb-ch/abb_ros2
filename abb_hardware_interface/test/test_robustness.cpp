@@ -369,9 +369,9 @@ TEST_F(Robustness, FastMotionStallDeactivatesInsteadOfCatchingUp)
   }
 }
 
-// The lag trip: a link gap at speed (shorter than the grace) leaves the
-// position sent behind the command, by more than the trip; the controller
-// stops right after the gap. The hardware deactivates and holds what was
+// The lag trip (defaults: step scale 1.5, 10 deg): a link gap at speed
+// (shorter than the grace) leaves the position sent behind the command, by
+// more than the trip; the controller stops right after the gap. The hardware deactivates and holds what was
 // sent, so nothing runs on after the stop (without the trip the reference
 // would catch up the lag after the controller stopped).
 TEST_F(Robustness, LagBeyondTheTripDeactivatesNoRunOn)
@@ -379,7 +379,7 @@ TEST_F(Robustness, LagBeyondTheTripDeactivatesNoRunOn)
   startInjecting(START);
   robot_->setFollow(true);
   robot_->start();
-  init({ { "egm_max_step_scale", "1.0" }, { "egm_loss_grace_ms", "500" } }, VMAX);
+  init({ { "egm_loss_grace_ms", "500" } }, VMAX);
   ASSERT_TRUE(activate());
   claim(true);
   double q = START[0] * DEG;
@@ -390,7 +390,7 @@ TEST_F(Robustness, LagBeyondTheTripDeactivatesNoRunOn)
   };
   run(100, controller, false);
   robot_->setSending(false);
-  run(50, controller, false);  // 100 ms gap: ~8.6 deg of lag
+  run(100, controller, false);  // 200 ms gap: ~17 deg of lag
   v = 0.0;                     // the controller stops
   robot_->setSending(true);
   const double at_stop = robot_->position()[0];
@@ -399,7 +399,7 @@ TEST_F(Robustness, LagBeyondTheTripDeactivatesNoRunOn)
   RecordProperty("travel_after_stop_deg", std::to_string(robot_->position()[0] - at_stop));
   // At most what was already forwarded: one reply's step plus one controller
   // cycle (a message arriving between read() and write()).
-  EXPECT_LE(std::abs(robot_->position()[0] - at_stop), (VMAX * 0.004 + VMAX * 0.002) / DEG + 1e-6)
+  EXPECT_LE(std::abs(robot_->position()[0] - at_stop), (1.5 * VMAX * 0.004 + VMAX * 0.002) / DEG + 1e-6)
       << "the reference ran on after the controller stopped";
 }
 
@@ -516,4 +516,63 @@ TEST_F(Robustness, VelocityOnlyClaimSendsNoSpeedRef)
   {
     ASSERT_EQ(x.speed[0], 0.0);
   }
+}
+
+// Normal motion never trips: a command at max_velocity (defaults) for 2 s,
+// accelerating and braking at 10 rad/s^2, on a steady link.
+TEST_F(Robustness, MotionAtMaxVelocityNeverTrips)
+{
+  Joints low = START;
+  low[0] = -165.0;  // ~165 deg of travel ahead (soft limit 171.4 deg)
+  startInjecting(low);
+  robot_->setFollow(true);
+  robot_->start();
+  init({ { "egm_loss_grace_ms", "500" } }, VMAX);
+  ASSERT_TRUE(activate());
+  claim(true);
+  double q = low[0] * DEG;
+  double v = 0.0;
+  int i = 0;
+  auto controller = [&] {
+    const double target = i++ < 750 ? VMAX : 0.0;
+    v = target > v ? std::min(target, v + 10.0 * 0.002) : std::max(target, v - 10.0 * 0.002);
+    q += v * 0.002;
+    command("joint_1", q);
+    command("joint_1", v, "velocity");
+  };
+  run(1000, controller);
+  EXPECT_TRUE(active_);
+  EXPECT_NEAR(robot_->replies().back().position[0], q / DEG, 1e-6);
+}
+
+// The threshold is a parameter: 3 deg trips on a 100 ms gap at 0.75 x
+// max_velocity (~8.6 deg of lag) that the default 10 deg rides through;
+// 0 is refused.
+TEST_F(Robustness, LagTripThresholdIsAParameter)
+{
+  for (const char* lag : { "3", "10" })
+  {
+    restart(START);
+    robot_->setFollow(true);
+    robot_->start();
+    init({ { "egm_loss_grace_ms", "500" }, { "egm_max_lag_deg", lag } }, VMAX);
+    ASSERT_TRUE(activate());
+    claim(true);
+    double q = START[0] * DEG;
+    auto controller = [&] {
+      q += 0.75 * VMAX * 0.002;
+      command("joint_1", q);
+    };
+    run(100, controller, false);
+    robot_->setSending(false);
+    run(50, controller, false);
+    robot_->setSending(true);
+    run(100, controller, false);
+    EXPECT_EQ(active_, std::string(lag) == "10") << "egm_max_lag_deg " << lag;
+  }
+  abb_hardware_interface::ABBSystemHardware hw;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  EXPECT_EQ(hw.on_init(makeInfo(port_ + 500, { { "egm_max_lag_deg", "0" } }, VMAX)), CallbackReturn::ERROR);
+#pragma GCC diagnostic pop
 }

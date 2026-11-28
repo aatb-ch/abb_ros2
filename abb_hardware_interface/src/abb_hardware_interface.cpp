@@ -91,6 +91,24 @@ CallbackReturn ABBSystemHardware::on_init(const hardware_interface::HardwareInfo
     RCLCPP_WARN(LOGGER, "Per-packet step limit off (egm_max_step_scale 0)");
   }
 
+  // Lag trip, see enforcePacketStep(): how far the position sent may lag the
+  // command before the hardware deactivates (default 10 deg / 100 mm).
+  const auto lag_deg_it = info_.hardware_parameters.find("egm_max_lag_deg");
+  if (lag_deg_it != info_.hardware_parameters.end())
+  {
+    max_lag_rad_ = std::stod(lag_deg_it->second) * abb::robot::Constants::DEG_TO_RAD;
+  }
+  const auto lag_mm_it = info_.hardware_parameters.find("egm_max_lag_mm");
+  if (lag_mm_it != info_.hardware_parameters.end())
+  {
+    max_lag_m_ = std::stod(lag_mm_it->second) / 1000.0;
+  }
+  if (!(max_lag_rad_ > 0.0 && max_lag_m_ > 0.0))
+  {
+    RCLCPP_FATAL(LOGGER, "egm_max_lag_deg and egm_max_lag_mm must be > 0");
+    return CallbackReturn::ERROR;
+  }
+
   // EGM speedRef feed-forward, see shapeVelocity().
   const auto vmode_it = info_.hardware_parameters.find("velocity_command_mode");
   if (vmode_it != info_.hardware_parameters.end())
@@ -868,7 +886,8 @@ std::string ABBSystemHardware::enforcePacketStep()
   // session (see superviseSession()). The soft limits' per-cycle step bound
   // stays as it is.
   // Lag trip: returns the first joint whose position sent would lag the
-  // command by more than LAG_TRIP_DEG (LAG_TRIP_M on a linear axis), else "".
+  // command by more than egm_max_lag_deg (egm_max_lag_mm on a linear axis),
+  // else "".
   // A reference behind the command keeps moving after the controller
   // stopped; write() deactivates instead, which holds what was sent.
   std::string lagging;
@@ -890,7 +909,7 @@ std::string ABBSystemHardware::enforcePacketStep()
         {
           const double step = max_step_scale_ * lim.max_velocity * sample_time_s_;
           const double pos = std::clamp(joint.command.position, last_sent_[k] - step, last_sent_[k] + step);
-          const double trip = joint.rotational ? LAG_TRIP_DEG * abb::robot::Constants::DEG_TO_RAD : LAG_TRIP_M;
+          const double trip = joint.rotational ? max_lag_rad_ : max_lag_m_;
           if (lagging.empty() && !(std::abs(joint.command.position - pos) <= trip))
           {
             lagging = lim.name;
@@ -1204,8 +1223,8 @@ return_type ABBSystemHardware::write(const rclcpp::Time& /*time*/, const rclcpp:
   if (!lagging.empty())
   {
     egm_lost_ = true;
-    egm_lost_reason_ = "the position sent for " + lagging + " lags its command by more than " +
-                       std::to_string(static_cast<int>(LAG_TRIP_DEG)) + " deg";
+    egm_lost_reason_ = "the position sent for " + lagging +
+                       " lags its command by more than egm_max_lag_deg / egm_max_lag_mm";
     RCLCPP_ERROR(LOGGER, "%s - deactivating the hardware and its controllers (activate it again to go on)",
                  egm_lost_reason_.c_str());
     return return_type::DEACTIVATE;
