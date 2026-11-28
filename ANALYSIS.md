@@ -227,15 +227,91 @@ bursts up to ~900 ms, 1.6 % loss, EGM inter-arrival bunching up to 213 ms.
 | D+E | `velocity_command_mode` (default unchanged), joint bounds never wider than the controller's | see PR |
 | F | rws_client callback groups, one RWS session pair, bounded RWS wait in the hardware | see PR |
 | F2 | rws_client: one RWSManager per role again (shared manager answered services "Server is busy" during polls) | see PR |
+| H | red-team fixes on top of the above: step limit counts only forwarded writes, hold the last forwarded position, step allowance by time (banked), lag trip, a controller-manager stall is a silence, unreadable datagrams never throw, `egm_max_step_scale` in (0, 1) refused, no speedRef on a held position | see PR |
+
+### H: red-team fixes
+
+Two fake-EGM red-team rounds, checked against a passive capture of a
+RobotStudio virtual controller (IRC5 VC, RW 6.16: sessions start at seqno
+0, `header.tm` is the controller's clock, all datagrams from one source
+address, arrival in bursts of ~6 messages every ~24 ms, p99 gap 24-27 ms,
+longest 38 ms). Only the fixes for bugs shown in a test and realistic on a
+real or virtual controller are kept, each a small change to the above:
+
+| change | bug (fake-EGM test) | realism |
+|---|---|---|
+| step limit counts only writes the managers forwarded (`notePending()` after the write, active channels only) | a write dropped during a gap became "last sent": 2-3 x the limit in one reply on a reversal during a gap | VC: every pause between bursts is longer than the managers' 5 reads |
+| hold the last forwarded position on a release / deactivation | the reply before it stepped the reference back by one reply when a controller stopped at speed | every controller stop mid-move |
+| step allowance by time, banking 6 samples, at most 2 per reply | on a bursty link abb_libegm answers the first message after each pause at once with a write from before it; one sample per reply then followed 82 % of max_velocity (30 deg lag at 175 deg/s, 3.4 deg run-on after the stop); after a stall the queued messages were answered at ~500/s and moved at 2-3 x max_velocity | VC (bursts), a loaded host |
+| lag trip: the position sent more than 5 deg (50 mm) behind the command (after the soft limits) deactivates, which holds what was sent | whatever keeps the step limit behind the command (a bursty link, a gap or a stall at speed) ran on after the controller stopped (up to 93 deg with a one-sample time budget) | VC, Wi-Fi, a loaded host |
+| a controller-manager stall longer than the grace is a silence (deactivate) | queued messages arrive at once after a stall, so the silence was never seen: 62 deg catch-up (in one reply with the step limit off) | a loaded host |
+| a message the managers cannot read never throws out of `read()` (no new message; nothing latched) | the exception stopped ros2_control's calls and abb_libegm repeated the last output with its speedRef (28.6 deg/s) | a robot description that does not match the controller |
+| `egm_max_step_scale` in (0, 1) refused | below 1 the sent position lags a command within max_velocity: 29 deg run-on at 0.25 | a configuration error |
+| speedRef 0 on a held position | a velocity-only claim sent 14 deg/s on a held position | a velocity-only controller |
+
+- **Why the lag trip is 5 deg.** The run-on after a stop is at most the lag,
+  so a few degrees. It must stay above the lag a bursty link causes in
+  normal motion: below 3 deg up to 175 deg/s on a fake link with the VC's
+  pattern; with the VC's longest gap (38 ms) on every 4th burst, 5 deg holds
+  to 150 deg/s and trips at 175 deg/s, while 3 deg already trips at
+  150 deg/s. It acts only with the step limit on (with it off, nothing
+  lags). A command faster than max_velocity is ramped by the soft limits, as
+  before.
+- **Why banked, 2 per reply.** Banking 6 samples (one VC burst cycle) lets
+  the replies of a burst keep up; 2 per reply lets one reply make up for one
+  that carried nothing (unbounded, one reply spent the whole bank, 4.7 deg,
+  once under host load). The largest step per reply on the bursty link
+  (1.4 deg at 175 deg/s) equals what the same link gives with no limit.
+  `egm_max_step_scale` thus means max_velocity per EGM sample on average,
+  at most twice that in one reply.
+
+**Deployment note: EGM port firewall.** abb_libegm does not expose the
+sender's address, and the driver does not tell senders apart. Accept EGM
+datagrams only from the robot controller, on every EGM channel port, on the
+host that runs the driver (filter on the address only: a virtual
+controller's source port is ephemeral):
+
+```sh
+# nftables (controller at 192.168.125.1, EGM port 6511)
+nft add table inet egm
+nft add chain inet egm input '{ type filter hook input priority 0; policy accept; }'
+nft add rule inet egm input udp dport 6511 ip saddr != 192.168.125.1 drop
+# or iptables
+iptables -I INPUT -p udp --dport 6511 ! -s 192.168.125.1 -j DROP
+```
+
+With the driver in a container on host networking the INPUT rule applies;
+for a published (bridged) port use the `DOCKER-USER` chain. Without the rule
+a single foreign datagram with a low sequence number is a new session (the
+hardware deactivates; while inactive its position can become the hold, 30
+deg in a test), and one with a higher number makes the robot's own messages
+stale until the hardware deactivates (lag trip or grace).
+
+**Tried and dropped** (not worth their size, or they caused new bugs):
+binding the channel to the session's stream by sequence number and time
+stamp (it delayed a new session by 3 messages, so a session after a jog got
+replies with the old position, and a time-stamp irregularity could stop a
+take; the firewall rule covers its cases); a plausibility check on the
+planned position (planned was never zero or missing on the VC; the check
+then caused a 3.8 deg backward step when messages resumed mid-move); a
+re-latch when messages resume after a silence; holding released joints one
+by one; RAPID UNDEFINED as running; lock-free switch callbacks; the
+`rws_client` constructor changes.
+
+### Known limits (H)
+- **A new session first seen at seqno >= 50** (its first 50 messages lost) reads as stale until it passes the old session's number. On the VC every session starts at 0 with MCI_STOPPED messages.
+- **Resume blip.** After a gap past the grace, the first reply is abb_libegm's last output (a write from the gap's first 10 ms).
+- **The bank** lets the reference catch up faster than scale x max_velocity for a moment: over a window W at most scale x max_velocity x (W + 24 ms).
+- **The lag trip at full speed** stops a move on an inbound gap longer than 5 deg / speed (29 ms at 175 deg/s).
 
 ### Owner decisions pending
-- `egm_max_step_scale` (default off): enable it, at 1.0 (max velocity per EGM sample)?
+- `egm_max_step_scale` (default off): enable it, at 1.0 (max velocity per EGM sample)? The lag trip (5 deg, a constant) acts only with it on.
 - `velocity_command_mode` (default `feedforward`): position_only / scaled, after a tuning matrix on the robot (no oscillation on step trajectories).
 - `egm_loss_grace_ms` (default 50 ms): a Wi-Fi link needed 500 ms; a longer grace only delays the stop on silence.
 
 ### Known limits (not fixed here)
 - **Lost replies.** If the link drops replies while robot messages still arrive (e.g. at the start of a blackout), the robot can see more than one step at once. The step limit is relative to what the driver sent; the robot's own EGM speed supervision (`\MaxSpeedDeviation`) is the complement.
-- **The first reply after a gap** can carry a write from the gap's first 10 ms (the managers forward writes until 5 reads without a new message). Bounded by 5 controller cycles of motion, or one step with the step limit.
+- **The first reply after a gap** can carry a write from the gap's first 10 ms (the managers forward writes until 5 reads without a new message). Bounded by 5 controller cycles of motion, or two samples with the step limit.
 - **Deferred:** EGM state as state interfaces (ROS 1 `abb_egm_state_controller`); an RWS poll failure publishes the all-false default state (as ROS 1).
 
 ### Simulator e2e (IRC5 RWS+EGM simulator, laggy EGM link)
