@@ -743,7 +743,10 @@ void ABBSystemHardware::holdLastCommand()
   {
     return;
   }
-  hold_position_ = last_sent_;
+  // The last position forwarded to the robot: abb_libegm replies with it
+  // anyway. The reply before it (last_sent_) would step the reference back
+  // by one reply's motion when a controller stops at speed.
+  hold_position_ = pending_.size() == last_sent_.size() ? pending_ : last_sent_;
   hold_valid_ = true;
   applyHold();
 }

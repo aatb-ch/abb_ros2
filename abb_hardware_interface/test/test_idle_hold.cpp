@@ -25,6 +25,18 @@ namespace
 {
 const Joints START{ 10.0, 20.0, -30.0, 40.0, 30.0, -60.0 };  // deg
 const Joints SAG{ 0.0, -0.4, 0.3, 0.0, -0.2, 0.0 };          // measured - reference
+void expectConstantHold(const std::vector<EgmReply>& r)
+{
+  ASSERT_FALSE(r.empty());
+  for (const auto& x : r)
+  {
+    for (int i = 0; i < 6; ++i)
+    {
+      ASSERT_EQ(x.position[i], r.front().position[i]) << "hold target changed while idle";
+      ASSERT_EQ(x.speed[i], 0.0);
+    }
+  }
+}
 }
 
 // Idle: the target is the robot's reference (not the sagging, noisy
@@ -177,4 +189,48 @@ TEST_F(HwTest, ActivationAfterUnansweredPeriodUsesNewestState)
   run(100);
   EXPECT_EQ(maxStep(robot_->replies()), 0.0);
   EXPECT_LT(maxDeviation(robot_->replies(), robot_->reference()), 1e-6);
+}
+
+// A controller drives joint_1 faster than the arm follows, then is stopped
+// mid-move (the JTC keeps its last position command, velocity 0): the robot
+// keeps the last position it was sent - the reference never steps back
+// towards the lagging arm - with no speed reference, bit-identical for 2 s of
+// idle. A stray write while unclaimed is ignored.
+TEST_F(HwTest, MidMoveReleaseKeepsTheLastCommandNeverReverses)
+{
+  startRobot(START);
+  robot_->setFollow(true, 20.0);  // the arm follows at most 20 deg/s
+  robot_->start();
+  init();
+  ASSERT_TRUE(activate());
+  claim(true);
+  double q = START[0] * DEG;
+  run(500, [&] {
+    q += 0.5 * 0.002;  // 0.5 rad/s (28.6 deg/s) on joint_1
+    command("joint_1", q);
+    command("joint_1", 0.5, "velocity");
+  });
+  ASSERT_GT(robot_->replies().back().speed[0], 1.0);
+  const size_t n_before = robot_->replies().size();
+  const double at_release = robot_->position()[0];
+  ASSERT_GT(q / DEG - at_release, 3.0) << "the command should run ahead of the arm";
+  claim(false);  // the JTC's on_deactivate keeps q, sets velocity 0
+  run(250);
+  const auto all = robot_->replies();
+  double max_reverse = 0.0;
+  for (size_t k = n_before; k < all.size(); ++k)
+  {
+    max_reverse = std::max(max_reverse, all[k - 1].position[0] - all[k].position[0]);
+  }
+  RecordProperty("max_reverse_deg", std::to_string(max_reverse));
+  RecordProperty("run_on_deg", std::to_string(robot_->position()[0] - at_release));
+  EXPECT_EQ(max_reverse, 0.0) << "the reference stepped back after the release";
+  robot_->clearReplies();
+  run(1000, [&] { command("joint_1", q + 1.0); });  // 2 s idle; a stray write, unclaimed
+  const auto r = robot_->replies();
+  ASSERT_GT(r.size(), 400u);
+  expectConstantHold(r);
+  // The controller's last command (written in the cycle before the release).
+  EXPECT_NEAR(r.front().position[0], q / DEG, 1e-6);
+  EXPECT_NEAR(robot_->position()[0], q / DEG, 1e-6) << "the arm did not come to rest at its last command";
 }
